@@ -152,3 +152,38 @@ class TestDetailWindow:
                 _m(2, 10, 30, "SL 330")]
         reader.ingest_messages(None, "chan", msgs)
         assert fake.calls[1]["call"].stop_loss is None
+
+
+class TestTheChannelAllowlistIsAGuard:
+    """TIP_TG_CHANNELS must bound what can be read, not merely what is parsed.
+
+    The Telethon session can read every chat the account has. If `fetch` would
+    accept any `--source` handed to it, one typo or one stray cron argument
+    pulls a private conversation into `external_signals`. These tests pin that
+    the refusal lives in fetch(), before any network call.
+    """
+
+    def test_a_channel_not_in_the_list_is_refused(self, monkeypatch):
+        monkeypatch.setenv("TIP_TG_CHANNELS", "tipchannel")
+        with pytest.raises(reader.NotAllowed):
+            reader.fetch("some_private_chat")
+
+    def test_an_empty_list_reads_nothing_rather_than_everything(self, monkeypatch):
+        """Failing open here would be the worst possible default."""
+        monkeypatch.setenv("TIP_TG_CHANNELS", "")
+        with pytest.raises(reader.NotAllowed):
+            reader.fetch("tipchannel")
+
+    @pytest.mark.parametrize("given", ["tipchannel", "@tipchannel", " TipChannel "])
+    def test_the_configured_channel_passes_in_the_forms_people_type_it(self, monkeypatch, given):
+        """'@name' is how Telegram shows it and how a user will paste it."""
+        monkeypatch.setenv("TIP_TG_CHANNELS", "@TipChannel")
+        assert reader.check_source(given) == given
+
+    def test_the_guard_runs_before_telethon_is_touched(self, monkeypatch):
+        """Refusal must not depend on telethon being installed or logged in."""
+        monkeypatch.setenv("TIP_TG_CHANNELS", "tipchannel")
+        monkeypatch.setattr(reader, "_client",
+                            lambda: pytest.fail("_client must not be reached"))
+        with pytest.raises(reader.NotAllowed):
+            reader.fetch("other_chat")

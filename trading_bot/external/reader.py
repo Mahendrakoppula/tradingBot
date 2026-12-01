@@ -57,6 +57,33 @@ def config() -> dict:
     }
 
 
+class NotAllowed(RuntimeError):
+    """Something tried to read a chat that is not a configured tip channel."""
+
+
+def _norm(name) -> str:
+    return str(name).strip().lstrip("@").casefold()
+
+
+def check_source(source) -> str:
+    """Refuse any chat outside TIP_TG_CHANNELS.
+
+    The session can read EVERY chat the account has, so the channel list is
+    the only thing standing between this reader and a private conversation.
+    That makes it a guard, not a convenience: enforced here in fetch() rather
+    than in the CLI, so a typo, a cron argument or a later caller cannot widen
+    the read. An empty list reads nothing at all, never everything.
+    """
+    allowed = {_norm(c) for c in config()["channels"]}
+    if not allowed:
+        raise NotAllowed("TIP_TG_CHANNELS is empty; nothing may be read")
+    if _norm(source) not in allowed:
+        raise NotAllowed(
+            f"{source!r} is not in TIP_TG_CHANNELS - refusing to read it"
+        )
+    return str(source)
+
+
 def _client():
     try:
         from telethon.sync import TelegramClient
@@ -125,7 +152,8 @@ def ingest_messages(db, source: str, messages: list[dict]) -> dict:
 
 
 def fetch(source: str, limit: int = 500, min_id: int = 0) -> list[dict]:
-    """Pull recent messages from one channel, oldest first. Read-only."""
+    """Pull recent messages from one configured channel, oldest first. Read-only."""
+    source = check_source(source)
     client = _client()
     out: list[dict] = []
     with client:

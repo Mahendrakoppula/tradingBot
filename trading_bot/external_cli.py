@@ -33,6 +33,25 @@ def _open(cfg) -> Database:
     return Database(cfg.database_url).connect()
 
 
+def _sources(args) -> list[str]:
+    """Resolve --source against TIP_TG_CHANNELS and fail fast if it is not one.
+
+    reader.fetch() refuses an unlisted chat anyway; catching it here turns a
+    repeating "poll failed" in `watch` into a single clear exit.
+    """
+    chosen = [args.source] if args.source else reader.config()["channels"]
+    if not chosen:
+        print("no channel given: pass --source or set TIP_TG_CHANNELS", file=sys.stderr)
+        raise SystemExit(2)
+    for src in chosen:
+        try:
+            reader.check_source(src)
+        except reader.NotAllowed as exc:
+            print(exc, file=sys.stderr)
+            raise SystemExit(2) from exc
+    return chosen
+
+
 def cmd_login(args) -> int:
     """One-time interactive Telegram login. You enter the code, not this process."""
     client = reader._client()
@@ -48,10 +67,7 @@ def cmd_backfill(args) -> int:
     cfg = EngineConfig.from_env()
     db = _open(cfg)
     store.ensure_schema(db)
-    sources = [args.source] if args.source else reader.config()["channels"]
-    if not sources:
-        print("no channel given: pass --source or set TIP_TG_CHANNELS", file=sys.stderr)
-        return 2
+    sources = _sources(args)
     for src in sources:
         since_id = 0 if args.all else store.last_msg_id(db, src)
         msgs = reader.fetch(src, limit=args.limit, min_id=since_id)
@@ -64,7 +80,7 @@ def cmd_watch(args) -> int:
     cfg = EngineConfig.from_env()
     db = _open(cfg)
     store.ensure_schema(db)
-    sources = [args.source] if args.source else reader.config()["channels"]
+    sources = _sources(args)
     print(f"watching {sources} every {args.interval}s; Ctrl-C to stop")
     while True:
         for src in sources:
