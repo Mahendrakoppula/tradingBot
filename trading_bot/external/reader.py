@@ -154,10 +154,13 @@ def ingest_messages(db, source: str, messages: list[dict]) -> dict:
 def fetch(source: str, limit: int = 500, min_id: int = 0) -> list[dict]:
     """Pull recent messages from one configured channel, oldest first. Read-only."""
     source = check_source(source)
+    # A private channel has no @handle, so TIP_TG_CHANNELS usually holds its
+    # numeric id. Telethon resolves an int peer but not its string spelling.
+    peer: object = int(source) if source.lstrip("-").isdigit() else source
     client = _client()
     out: list[dict] = []
     with client:
-        for m in client.iter_messages(source, limit=limit, min_id=min_id):
+        for m in client.iter_messages(peer, limit=limit, min_id=min_id):
             out.append({
                 "id": m.id,
                 "date": m.date,

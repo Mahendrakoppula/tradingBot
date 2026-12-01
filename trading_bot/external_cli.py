@@ -1,6 +1,7 @@
 """CLI for logging and scoring third-party tip channels.
 
     python -m trading_bot.external_cli login                      # once, interactive
+    python -m trading_bot.external_cli channels                   # find the channel id
     python -m trading_bot.external_cli pull  --source <chan> --out msgs.jsonl
     python -m trading_bot.external_cli load  --in  msgs.jsonl
     python -m trading_bot.external_cli backfill --source <chan>
@@ -76,6 +77,39 @@ def cmd_login(args) -> int:
         me = client.get_me()
         print(f"signed in as: {getattr(me, 'username', None) or getattr(me, 'first_name', '?')}")
         print(f"session file: {reader.config()['session']}")
+    return 0
+
+
+def cmd_channels(args) -> int:
+    """List the channels and groups this account is in, to fill TIP_TG_CHANNELS.
+
+    Needed because a private channel has no @handle: its numeric id is the
+    only stable way to name it, and Telegram's own UI does not show it.
+
+    Deliberately narrow. It lists broadcast channels and groups only - never
+    private conversations - prints a title and an id, and reads no message
+    content at all. It also runs before the TIP_TG_CHANNELS guard exists,
+    which is the one command that has to.
+
+    The output is a list of what you subscribe to. It prints to your console
+    and belongs nowhere else; copy the one id you want into the config file.
+    """
+    client = reader._client()
+    rows = 0
+    with client:
+        for d in client.iter_dialogs():
+            e = d.entity
+            broadcast = bool(getattr(e, "broadcast", False))
+            if not broadcast and not bool(getattr(e, "megagroup", False)):
+                continue
+            handle = getattr(e, "username", None)
+            ident = f"@{handle}" if handle else str(d.id)
+            print(f"{'channel' if broadcast else 'group':8} {ident:22} {d.name}")
+            rows += 1
+    if not rows:
+        print("no channels or groups found on this account")
+        return 1
+    print('\nPut ONE of the identifiers above into TIP_TG_CHANNELS.')
     return 0
 
 
@@ -239,6 +273,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="external_cli")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("login")
+    sub.add_parser("channels")
 
     pull = sub.add_parser("pull")
     pull.add_argument("--source", default=None)
@@ -257,7 +292,8 @@ def main(argv=None) -> int:
         if name == "watch":
             p.add_argument("--interval", type=int, default=60)
     args = ap.parse_args(argv)
-    fn = {"login": cmd_login, "pull": cmd_pull, "load": cmd_load,
+    fn = {"login": cmd_login, "channels": cmd_channels,
+          "pull": cmd_pull, "load": cmd_load,
           "backfill": cmd_backfill, "watch": cmd_watch,
           "score": cmd_score, "report": cmd_report}[args.cmd]
     return fn(args)

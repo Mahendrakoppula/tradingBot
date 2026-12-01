@@ -15,11 +15,15 @@
 # First run only:
 #     .\deploy\tip_pull.ps1 -Login
 #
+# To find a private channel's numeric id (it has no @handle), once:
+#     .\deploy\tip_pull.ps1 -Channels
+#
 # Then, any time:
 #     .\deploy\tip_pull.ps1
 #
 param(
     [switch]$Login,
+    [switch]$Channels,
     [int]$Limit = 500,
     [string]$Out = "$HOME\.tipreader\tip_messages.jsonl"
 )
@@ -52,7 +56,11 @@ foreach ($line in Get-Content $cfgFile) {
 # Keep the session beside the config, not in the repo or the working directory.
 $env:TIP_TG_SESSION = Join-Path $cfgDir "tipreader.session"
 
-foreach ($required in @("TIP_TG_API_ID", "TIP_TG_API_HASH", "TIP_TG_CHANNELS")) {
+# -Channels is the command you run to LEARN the channel id, so it cannot
+# require it. Every other command must have it: it is the read guard.
+$need = @("TIP_TG_API_ID", "TIP_TG_API_HASH")
+if (-not $Channels) { $need += "TIP_TG_CHANNELS" }
+foreach ($required in $need) {
     if (-not (Get-Item "env:$required" -ErrorAction SilentlyContinue)) {
         Write-Error "$required is not set in $cfgFile"
     }
@@ -62,6 +70,8 @@ Push-Location $PSScriptRoot\..
 try {
     if ($Login) {
         & $python -m trading_bot.external_cli login
+    } elseif ($Channels) {
+        & $python -m trading_bot.external_cli channels
     } else {
         & $python -m trading_bot.external_cli pull --limit $Limit --out $Out
         if ($LASTEXITCODE -eq 0) {

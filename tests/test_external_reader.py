@@ -187,3 +187,43 @@ class TestTheChannelAllowlistIsAGuard:
                             lambda: pytest.fail("_client must not be reached"))
         with pytest.raises(reader.NotAllowed):
             reader.fetch("other_chat")
+
+
+class TestNumericChannelIds:
+    """A private channel has no @handle, so TIP_TG_CHANNELS holds its numeric
+    id. Telethon resolves an int peer but not its string spelling, so passing
+    the config value through verbatim would fail to resolve every time."""
+
+    class FakeClient:
+        def __init__(self):
+            self.peer = "<unset>"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def iter_messages(self, peer, limit=None, min_id=0):
+            self.peer = peer
+            return []
+
+    def test_a_numeric_id_reaches_telethon_as_an_int(self, monkeypatch):
+        monkeypatch.setenv("TIP_TG_CHANNELS", "-1001234567890")
+        fake = self.FakeClient()
+        monkeypatch.setattr(reader, "_client", lambda: fake)
+        reader.fetch("-1001234567890")
+        assert fake.peer == -1001234567890
+        assert isinstance(fake.peer, int)
+
+    def test_a_username_is_left_as_a_string(self, monkeypatch):
+        monkeypatch.setenv("TIP_TG_CHANNELS", "tipchannel")
+        fake = self.FakeClient()
+        monkeypatch.setattr(reader, "_client", lambda: fake)
+        reader.fetch("tipchannel")
+        assert fake.peer == "tipchannel"
+
+    def test_a_numeric_id_still_has_to_be_allowlisted(self, monkeypatch):
+        monkeypatch.setenv("TIP_TG_CHANNELS", "-1001234567890")
+        with pytest.raises(reader.NotAllowed):
+            reader.fetch("-1009999999999")
