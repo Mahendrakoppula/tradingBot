@@ -137,9 +137,29 @@ def test_bad_signal_status_rejected(name, factory):
 
 
 def test_migrations_are_versioned_and_idempotent_sql():
+    """Every schema-changing statement must be re-runnable.
+
+    `migrate()` is called on every service start, so a statement without an
+    IF [NOT] EXISTS guard fails the second boot. The check used to look for
+    "CREATE TABLE IF NOT EXISTS" specifically, which rejected a perfectly
+    idempotent ALTER TABLE ... ADD COLUMN IF NOT EXISTS. It now checks the
+    property that actually matters, per statement.
+    """
     versions = [v for v, _ in MIGRATIONS]
     assert versions == sorted(versions) == list(range(1, len(versions) + 1))
-    assert all("CREATE TABLE IF NOT EXISTS" in sql for _, sql in MIGRATIONS)
+
+    guarded = ("IF NOT EXISTS", "IF EXISTS", "OR REPLACE")
+    for version, sql in MIGRATIONS:
+        for raw in sql.split(";"):
+            stmt = "\n".join(
+                line for line in raw.splitlines() if not line.strip().startswith("--")
+            ).strip()
+            if not stmt:
+                continue
+            assert any(g in stmt.upper() for g in guarded), (
+                f"migration v{version} has an unguarded statement, so a second "
+                f"boot would fail: {stmt.splitlines()[0][:80]!r}"
+            )
 
 
 @pytest.mark.skipif(not PG_URL, reason="TECH_TEST_DATABASE_URL not set")
