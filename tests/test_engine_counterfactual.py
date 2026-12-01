@@ -132,3 +132,81 @@ class TestByStage:
     def test_no_scored_signals_is_not_a_crash(self):
         got = cf.by_stage([])
         assert got["scored"] == 0 and got["all_signals"] is None
+
+
+class TestSessionPhase:
+    """Bucketing by raw hour would split 09:15-10:00, which trades nothing like
+    the rest of the day."""
+
+    @pytest.mark.parametrize("hh,mm,want", [
+        (9, 0, "PRE"), (9, 15, "OPEN"), (9, 59, "OPEN"), (10, 0, "MORNING"),
+        (11, 29, "MORNING"), (11, 30, "MIDDAY"), (12, 59, "MIDDAY"),
+        (13, 0, "EARLY_AFTERNOON"), (14, 0, "AFTERNOON"), (15, 0, "CLOSE"),
+        (15, 29, "CLOSE"), (15, 30, "POST"),
+    ])
+    def test_phases(self, hh, mm, want):
+        assert cf.session_phase(dt.datetime(2026, 11, 20, hh, mm, tzinfo=IST)) == want
+
+    def test_a_utc_timestamp_is_converted_not_bucketed_raw(self):
+        """The journal stores timestamptz; reading one as UTC would move every
+        signal into the wrong phase."""
+        utc = dt.datetime(2026, 11, 20, 4, 30, tzinfo=dt.timezone.utc)  # 10:00 IST
+        assert cf.session_phase(utc) == "MORNING"
+
+
+class TestByDimension:
+    def _out(self, net, regime="TREND", underlying="NIFTY", hh=10, direction="up"):
+        return cf.SignalOutcome(signal_id="s", ts=dt.datetime(2026, 11, 20, hh, 0, tzinfo=IST),
+                                stage="RANKING", status="rejected", underlying=underlying,
+                                direction=direction, regime=regime, net_pct=net)
+
+    def test_small_buckets_are_held_out_of_the_headline(self):
+        """A 3-sample bucket with a 100% win rate is not a finding, and letting
+        it set the spread would manufacture one."""
+        outs = [self._out(5.0, regime="TREND") for _ in range(30)]
+        outs += [self._out(99.0, regime="RARE") for _ in range(3)]
+        got = cf.by_dimension(outs)
+        regime = got["dimensions"]["regime"]
+        assert "TREND" in regime["buckets"] and "RARE" not in regime["buckets"]
+        assert regime["too_small_to_read"] == {"RARE": 3}
+
+    def test_the_spread_is_none_when_only_one_bucket_is_readable(self):
+        outs = [self._out(5.0) for _ in range(30)]
+        assert got_spread(outs, "regime") is None
+
+    def test_it_reports_the_win_rate_spread(self):
+        outs = [self._out(5.0, regime="TREND") for _ in range(30)]
+        outs += [self._out(-5.0, regime="RANGE") for _ in range(30)]
+        assert got_spread(outs, "regime") == 100.0
+
+    def test_nothing_scored_is_not_a_crash(self):
+        assert "error" in cf.by_dimension([])
+
+
+def got_spread(outs, dim):
+    return cf.by_dimension(outs)["dimensions"][dim]["win_rate_spread_pp"]
+
+
+class TestSplitCheck:
+    def _series(self, nets, regime="TREND"):
+        base = dt.datetime(2026, 10, 1, 10, 0, tzinfo=IST)
+        return [cf.SignalOutcome(signal_id=str(i), ts=base + dt.timedelta(days=i),
+                                 stage="RANKING", status="rejected", underlying="NIFTY",
+                                 direction="up", regime=regime, net_pct=n)
+                for i, n in enumerate(nets)]
+
+    def test_a_bucket_that_is_one_good_period_is_called_out(self):
+        """The whole point: a bucket chosen because it looks best is exactly
+        the one that needs this test."""
+        outs = self._series([20.0] * 25 + [-20.0] * 25)
+        got = cf.split_check(outs, "regime", "TREND")
+        assert "DOES NOT HOLD" in got["verdict"]
+
+    def test_a_consistent_bucket_passes(self):
+        outs = self._series([8.0, -3.0] * 25)
+        got = cf.split_check(outs, "regime", "TREND")
+        assert got["verdict"] == "consistent across both halves"
+
+    def test_too_few_to_split_says_so_rather_than_guessing(self):
+        got = cf.split_check(self._series([5.0] * 10), "regime", "TREND")
+        assert got["verdict"] == "too few to split"

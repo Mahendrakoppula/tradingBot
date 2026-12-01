@@ -51,6 +51,21 @@ HORIZON = dt.timedelta(hours=6)
 DEFAULT_RULE = Rule(stop_pct=25.0, take_pct=None, time_stop_min=None)
 
 
+#  §37 session phases, as the engine's own clock labels them. Bucketing by raw
+#  hour would split 09:15-10:00, which behaves nothing like the rest of the day.
+def session_phase(ts: dt.datetime) -> str:
+    ist = ts.astimezone(dt.timezone(dt.timedelta(hours=5, minutes=30)))
+    m = ist.hour * 60 + ist.minute
+    if m < 9 * 60 + 15:
+        return "PRE"
+    for end, name in ((10 * 60, "OPEN"), (11 * 60 + 30, "MORNING"), (13 * 60, "MIDDAY"),
+                      (14 * 60, "EARLY_AFTERNOON"), (15 * 60, "AFTERNOON"),
+                      (15 * 60 + 30, "CLOSE")):
+        if m < end:
+            return name
+    return "POST"
+
+
 @dataclass
 class SignalOutcome:
     signal_id: str
@@ -59,6 +74,8 @@ class SignalOutcome:
     status: str
     underlying: str
     direction: str
+    regime: str | None = None
+    strategy: str | None = None
     option_type: str | None = None
     strike: float | None = None
     expiry: dt.date | None = None
@@ -125,7 +142,9 @@ def _quotes(db, underlying: str, strike: float, option_type: str, expiry: dt.dat
 def signal_rows(db, limit: int = 2000) -> list[dict]:
     return db.conn.execute(
         """
-        SELECT signal_id::text AS signal_id, ts, stage, status, underlying, direction
+        SELECT signal_id::text AS signal_id, ts, stage, status, underlying, direction,
+               snapshot->>'regime'   AS regime,
+               snapshot->>'strategy' AS strategy
           FROM signals
          WHERE direction IN ('up', 'down')
          ORDER BY ts DESC
@@ -138,7 +157,8 @@ def signal_rows(db, limit: int = 2000) -> list[dict]:
 def replay_signal(db, row: dict, rule: Rule = DEFAULT_RULE) -> SignalOutcome:
     out = SignalOutcome(signal_id=row["signal_id"], ts=row["ts"], stage=row["stage"],
                         status=row["status"], underlying=row["underlying"],
-                        direction=row["direction"])
+                        direction=row["direction"], regime=row.get("regime"),
+                        strategy=row.get("strategy"))
     option_type = _TYPE_FOR.get(row["direction"])
     if option_type is None:
         out.note = "direction_not_directional"
@@ -237,14 +257,125 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="counterfactual")
     ap.add_argument("--limit", type=int, default=2000)
     ap.add_argument("--stop-pct", type=float, default=DEFAULT_RULE.stop_pct)
+    ap.add_argument("--split-dim", choices=sorted(_DIMENSIONS),
+                    help="split-check EVERY readable bucket in this dimension, "
+                         "not just the best-looking one")
     args = ap.parse_args(argv)
 
     rule = Rule(stop_pct=args.stop_pct, take_pct=None, time_stop_min=None)
     db = Database(EngineConfig.from_env().database_url).connect()
     outcomes = [replay_signal(db, r, rule) for r in signal_rows(db, limit=args.limit)]
     print(json.dumps(by_stage(outcomes), indent=2, default=str))
+
+    dims = by_dimension(outcomes)
+    print(json.dumps(dims, indent=2, default=str))
+
+    # Split-check the most extreme readable bucket in the widest dimension.
+    # Chosen BECAUSE it looks best, which is why it is the one to test.
+    best = None
+    for dim, body in dims.get("dimensions", {}).items():
+        for name, row in body.get("buckets", {}).items():
+            if best is None or row["win_rate_pct"] > best[2]:
+                best = (dim, name, row["win_rate_pct"])
+    if best:
+        print(json.dumps(split_check(outcomes, best[0], best[1]), indent=2, default=str))
+
+    if args.split_dim:
+        # Checking every bucket, not only the winner, is the difference between
+        # validating a finding and confirming one.
+        buckets = dims["dimensions"][args.split_dim]["buckets"]
+        print(json.dumps({
+            "split_checks": [split_check(outcomes, args.split_dim, b) for b in buckets]
+        }, indent=2, default=str))
     return 0
 
+
+
+# --------------------------------------------------------------------------
+# Does the outcome vary by anything the engine can see BEFORE deciding?
+# --------------------------------------------------------------------------
+# The stage comparison said the gates do not discriminate. That leaves the
+# question of whether ANY visible dimension does. Slicing 618 outcomes several
+# ways is multiple comparisons again, so every bucket reports its n, small
+# buckets are pooled out of the headline, and the most extreme bucket gets a
+# chronological split check - the same discipline as the exit-rule sweep.
+
+MIN_BUCKET = 25
+
+
+def _stats(vals: list[float]) -> dict:
+    vals = sorted(vals)
+    return {
+        "n": len(vals),
+        "mean_net_pct": round(sum(vals) / len(vals), 2),
+        "median_net_pct": round(vals[len(vals) // 2], 2),
+        "win_rate_pct": round(100.0 * sum(1 for v in vals if v > 0) / len(vals), 1),
+    }
+
+
+_DIMENSIONS = {
+    "regime": lambda o: o.regime or "(none)",
+    "underlying": lambda o: o.underlying,
+    "session_phase": lambda o: session_phase(o.ts),
+    "direction": lambda o: o.direction,
+    "strategy": lambda o: o.strategy or "(none)",
+}
+
+
+def by_dimension(outcomes: list[SignalOutcome], min_bucket: int = MIN_BUCKET) -> dict:
+    scored = [o for o in outcomes if o.net_pct is not None]
+    if not scored:
+        return {"error": "nothing scored"}
+    base = _stats([o.net_pct for o in scored])
+    report: dict = {"base_rate": base, "min_bucket": min_bucket, "dimensions": {}}
+
+    for dim, key in _DIMENSIONS.items():
+        buckets: dict[str, list[float]] = {}
+        for o in scored:
+            buckets.setdefault(key(o), []).append(o.net_pct)
+        big = {k: v for k, v in buckets.items() if len(v) >= min_bucket}
+        small = {k: len(v) for k, v in buckets.items() if len(v) < min_bucket}
+        rows = {k: _stats(v) for k, v in sorted(big.items(), key=lambda kv: -len(kv[1]))}
+        spread = None
+        if len(rows) >= 2:
+            wins = [r["win_rate_pct"] for r in rows.values()]
+            spread = round(max(wins) - min(wins), 1)
+        report["dimensions"][dim] = {
+            "buckets": rows,
+            "too_small_to_read": small,
+            # The headline: how far apart are the win rates? The stage
+            # comparison produced ~2pp, which is noise.
+            "win_rate_spread_pp": spread,
+        }
+    return report
+
+
+def split_check(outcomes: list[SignalOutcome], dim: str, bucket: str) -> dict:
+    """Does one bucket hold up across time, or is it one good fortnight?
+
+    Reported for whichever bucket looks best, because a bucket chosen BECAUSE
+    it looks best is exactly the one that needs this test.
+    """
+    key = _DIMENSIONS[dim]
+    vals = sorted(((o.ts, o.net_pct) for o in outcomes
+                   if o.net_pct is not None and key(o) == bucket), key=lambda t: t[0])
+    if len(vals) < 2 * MIN_BUCKET:
+        return {"dimension": dim, "bucket": bucket, "n": len(vals),
+                "verdict": "too few to split"}
+    cut = len(vals) // 2
+    first, second = [v for _, v in vals[:cut]], [v for _, v in vals[cut:]]
+    a, b = _stats(first), _stats(second)
+    holds = (a["win_rate_pct"] > 0 and b["win_rate_pct"] > 0
+             and abs(a["win_rate_pct"] - b["win_rate_pct"]) <= 10
+             and (a["mean_net_pct"] > 0) == (b["mean_net_pct"] > 0))
+    return {
+        "dimension": dim, "bucket": bucket,
+        "first_half": {"window": [str(vals[0][0]), str(vals[cut - 1][0])], **a},
+        "second_half": {"window": [str(vals[cut][0]), str(vals[-1][0])], **b},
+        "verdict": ("consistent across both halves" if holds
+                    else "DOES NOT HOLD - the two halves disagree, so this bucket "
+                         "is a period, not a property"),
+    }
 
 if __name__ == "__main__":
     raise SystemExit(main())
