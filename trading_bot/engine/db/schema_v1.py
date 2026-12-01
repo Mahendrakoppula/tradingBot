@@ -283,4 +283,11 @@ CREATE TABLE IF NOT EXISTS external_signal_scores (
 );
 """
 
-MIGRATIONS: list[tuple[int, str]] = [(1, V1), (2, V2)]
+V3 = """
+-- A dated weekly expiry ("BUY SENSEX 12TH NOV 80200 CE"). Without the day,
+-- resolving "NOV" takes MAX(expiry) in November - the MONTHLY series - and
+-- scores a completely different contract.
+ALTER TABLE external_signals ADD COLUMN IF NOT EXISTS expiry_day int;
+"""
+
+MIGRATIONS: list[tuple[int, str]] = [(1, V1), (2, V2), (3, V3)]

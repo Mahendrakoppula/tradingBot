@@ -211,7 +211,8 @@ def cmd_score(args) -> int:
     for r in rows:
         posted = r["posted_at"]
         horizon = POSITIONAL_HORIZON if r["positional"] else INTRADAY_HORIZON
-        expiry = store.nearest_expiry(db, r["underlying"], posted.date(), r["month"])
+        expiry = store.nearest_expiry(db, r["underlying"], posted.date(), r["month"],
+                                      day=r.get("expiry_day"))
         quotes = []
         if expiry is not None:
             quotes = store.quotes_after(db, r["underlying"], float(r["strike"]), r["option_type"],

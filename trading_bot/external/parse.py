@@ -20,9 +20,14 @@ _MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT",
 _CALL = re.compile(
     r"\b(?P<side>BUY|SELL)\s+"
     r"(?P<underlying>" + "|".join(UNDERLYINGS) + r")\s+"
+    # "12TH NOV" is a dated weekly, not the NOV monthly series.
+    r"(?:(?P<day>\d{1,2})\s*(?:ST|ND|RD|TH)\s+)?"
     r"(?:(?P<month>" + "|".join(_MONTHS) + r")\s+)?"
     r"(?P<strike>\d{3,6}(?:\.\d+)?)\s*"
-    r"(?P<option_type>CE|PE)\b"
+    r"(?P<option_type>CE|PE)"
+    # "PEABOVE 300" has no word boundary after PE but is still a call. The
+    # keyword alternative requires a digit, so "REPEAT"/"PEAT" cannot match.
+    r"(?=\s|$|[^A-Za-z]|(?:ABOVE|BELOW|AT)\s*\d)"
     r"(?:\s*(?P<trigger_kind>ABOVE|BELOW|AT)\s*(?P<trigger>\d+(?:\.\d+)?))?",
     re.IGNORECASE,
 )
@@ -30,7 +35,7 @@ _SL = re.compile(r"\bSL\s*:?\s*(?P<sl>\d+(?:\.\d+)?)", re.IGNORECASE)
 # "TARGETS 410...450...500+", "TARGETS 1300...1400...1650++", "TARGET 425....450"
 _TARGETS = re.compile(r"\bTARGETS?\s*:?\s*(?P<body>[\d\s.+]+)", re.IGNORECASE)
 # a standalone price print - the channel's most common update: "463", "1660"
-_BARE_PRICE = re.compile(r"^\s*(?P<price>\d{2,6}(?:\.\d+)?)\s*$")
+_BARE_PRICE = re.compile(r"^\s*(?P<price>\d{2,6}(?:\.\d+)?)\s*\+{0,2}\s*$")
 _WATCHLIST = re.compile(r"\bWATCH\s*LIST\b", re.IGNORECASE)
 
 # Risk tier the channel attaches to a call. Order matters: VERY RISKY first, or
@@ -48,8 +53,8 @@ _POSITIONAL = re.compile(r"\bPOSITIONAL\b")
 # "RISK TRIAL" is the channel's own recurring typo for "RISK TRAIL" - kept so a
 # spelling slip does not silently drop an exit marker.
 _MARKERS = (
-    (re.compile(r"\bSL\s*(GONE|HIT)\b"), "SL_HIT"),
-    (re.compile(r"\bALL\s*DONE\b"), "ALL_DONE"),
+    (re.compile(r"\bSL\s*(GONE|HIT|TAKEN)\b"), "SL_HIT"),
+    (re.compile(r"\bALL\s*(TARGETS?\s*)?DONE\b"), "ALL_DONE"),
     (re.compile(r"\b(1ST|FIRST)\s*TARGET\s*DONE\b"), "TARGET_1"),
     (re.compile(r"\b(2ND|SECOND)\s*TARGET\s*DONE\b"), "TARGET_2"),
     (re.compile(r"\b(3RD|THIRD)\s*TARGET\s*DONE\b"), "TARGET_3"),
@@ -79,11 +84,12 @@ class Call:
     label: str | None = None                 # None (= "safe") | RISKY | VERY_RISKY | HERO_ZERO
     positional: bool = False                 # held across sessions, not intraday
     month: str | None = None                 # "DEC" -> monthly series; None -> weekly
+    expiry_day: int | None = None            # "12TH NOV" -> that weekly, not the monthly
     raw: str = ""
 
     @property
     def key(self) -> tuple:
-        return (self.underlying, self.strike, self.option_type, self.month)
+        return (self.underlying, self.strike, self.option_type, self.month, self.expiry_day)
 
     def is_complete(self) -> bool:
         """Scoreable only once it has a stop and at least one target. The
@@ -151,6 +157,7 @@ def parse_call(text: str) -> Call | None:
         label=label,
         positional=bool(_POSITIONAL.search(upper)),
         month=(match.group("month") or "").upper() or None,
+        expiry_day=int(match.group("day")) if match.group("day") else None,
         raw=text,
     )
 

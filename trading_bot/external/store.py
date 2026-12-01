@@ -21,15 +21,15 @@ def insert_call(db, source: str, msg_id: int, posted_at: dt.datetime, call: Call
     row = db.conn.execute(
         """
         INSERT INTO external_signals
-          (source, msg_id, posted_at, underlying, strike, option_type, month, side,
-           trigger_price, trigger_kind, stop_loss, targets, label, positional, raw)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+          (source, msg_id, posted_at, underlying, strike, option_type, month, expiry_day,
+           side, trigger_price, trigger_kind, stop_loss, targets, label, positional, raw)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
         ON CONFLICT (source, msg_id) DO NOTHING
         RETURNING id
         """,
         (source, msg_id, posted_at, call.underlying, call.strike, call.option_type,
-         call.month, call.side, call.trigger, call.trigger_kind, call.stop_loss,
-         call.targets, call.label, call.positional, call.raw),
+         call.month, call.expiry_day, call.side, call.trigger, call.trigger_kind,
+         call.stop_loss, call.targets, call.label, call.positional, call.raw),
     ).fetchone()
     return row["id"] if row else None
 
@@ -114,10 +114,27 @@ def unscored_calls(db, source: str | None = None, limit: int = 500) -> list[dict
     ).fetchall()
 
 
-def nearest_expiry(db, underlying: str, on_date: dt.date, month: str | None) -> dt.date | None:
-    """The series a call refers to. A bare call means the nearest weekly; a call
-    naming a month ("BANKNIFTY DEC") means that month's series, for which the
-    LAST expiry on or after the date is the right one."""
+def nearest_expiry(db, underlying: str, on_date: dt.date, month: str | None,
+                   day: int | None = None) -> dt.date | None:
+    """The series a call refers to.
+
+    A bare call means the nearest weekly. A call naming a month
+    ("BANKNIFTY DEC") means that month's series, for which the LAST expiry on
+    or after the date is the right one. A call naming a DAY ("12TH NOV") means
+    that exact weekly - and returns None rather than falling back, because
+    silently scoring the monthly instead would measure a different contract
+    and report it as this one.
+    """
+    if day is not None:
+        row = db.conn.execute(
+            """
+            SELECT MIN(expiry) AS e FROM option_chain_snapshots
+             WHERE underlying = %s AND ts::date = %s
+               AND EXTRACT(DAY FROM expiry) = %s AND expiry >= %s
+            """ + (" AND to_char(expiry, 'MON') = %s" if month else ""),
+            (underlying, on_date, day, on_date) + ((month.upper(),) if month else ()),
+        ).fetchone()
+        return row["e"] if row and row["e"] else None
     if month:
         row = db.conn.execute(
             """

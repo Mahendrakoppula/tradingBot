@@ -130,3 +130,65 @@ class TestClassification:
 
     def test_unknown_text_classifies_as_nothing(self):
         assert parse_message("Good morning traders") is None
+
+
+class TestGapsFoundInFiftyThreeDaysOfFeed:
+    """Every fixture here is a message the parser silently DROPPED.
+
+    Found by running the parser over the whole 2026-10-09..2026-12-01 pull and
+    auditing what failed to classify. That audit is the only reason these are
+    known: each one looked like noise in aggregate and was a real call or a
+    real outcome.
+    """
+
+    def test_a_missing_space_before_above(self):
+        """'PEABOVE 300' - one typo dropped an entire call."""
+        c = parse_call("BUY SENSEX OCT 72500 PEABOVE 300")
+        assert c is not None
+        assert c.strike == 72500.0 and c.option_type == "PE"
+        assert c.trigger == 300.0 and c.trigger_kind == "ABOVE"
+
+    @pytest.mark.parametrize("text,day,strike", [
+        ("BUY SENSEX 12TH NOV 80200 CE ABOVE 520", 12, 80200.0),
+        ("BUY SENSEX 12TH NOV 80400 PE ABOVE 470", 12, 80400.0),
+        ("BUY SENSEX 5TH NOV 73700 PE ABOVE 460", 5, 73700.0),
+    ])
+    def test_a_dated_weekly_expiry(self, text, day, strike):
+        """'12TH NOV' is a specific weekly. Resolving it as the NOV monthly
+        would score a different contract and report it as this one."""
+        c = parse_call(text)
+        assert c is not None
+        assert c.expiry_day == day and c.month == "NOV" and c.strike == strike
+
+    def test_a_dated_call_is_a_different_contract_from_the_monthly(self):
+        """The key must separate them, or an update attaches to the wrong call."""
+        dated = parse_call("BUY SENSEX 12TH NOV 80200 CE ABOVE 520")
+        monthly = parse_call("BUY SENSEX NOV 80200 CE ABOVE 520")
+        assert dated.key != monthly.key
+
+    def test_peat_is_still_not_a_call(self):
+        """Loosening the boundary after PE/CE must not let a word through: the
+        keyword alternative requires a digit after it."""
+        assert parse_call("BUY SENSEX 84300 PEAT") is None
+        assert parse_call("BUY SENSEX 84300 PEAK 300") is None
+
+    @pytest.mark.parametrize("text", ["SL TAKEN", "sl taken"])
+    def test_sl_taken_is_a_stop_loss(self, text):
+        """11 of these in 53 days. Missing them biases a measured hit rate
+        UPWARD - it drops losses while keeping wins, which is the worst
+        direction for a number meant to decide whether to pay for tips."""
+        assert parse_update(text).marker == "SL_HIT"
+
+    @pytest.mark.parametrize("text", ["ALL TARGET DONE", "ALL TARGETS DONE", "ALL DONE"])
+    def test_all_target_done_is_the_same_marker_as_all_done(self, text):
+        """18 of these. The channel uses all three spellings interchangeably."""
+        assert parse_update(text).marker == "ALL_DONE"
+
+    @pytest.mark.parametrize("text,price", [("500+", 500.0), ("1660++", 1660.0)])
+    def test_a_price_print_with_a_trailing_plus(self, text, price):
+        """32 of these: '500+' is 'reached 500 and beyond', still a price."""
+        u = parse_update(text)
+        assert u.claimed_price == price
+
+    def test_a_trailing_plus_price_is_not_confused_with_a_percentage(self):
+        assert parse_update("50%+") is None
