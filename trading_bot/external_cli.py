@@ -1,0 +1,166 @@
+"""CLI for logging and scoring third-party tip channels.
+
+    python -m trading_bot.external_cli login                      # once, interactive
+    python -m trading_bot.external_cli backfill --source <chan>
+    python -m trading_bot.external_cli watch    --source <chan> --interval 60
+    python -m trading_bot.external_cli score
+    python -m trading_bot.external_cli report
+
+This never places an order. It records what a channel claimed and compares it
+with the option chain the engine recorded at the time.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import sys
+import time
+
+from trading_bot.engine.config import EngineConfig
+from trading_bot.engine.db.dal import Database
+from trading_bot.external import reader, store
+from trading_bot.external.score import score_call, summarise
+from trading_bot.timeutil import IST
+
+# How long after a call to keep looking for its outcome. Intraday calls resolve
+# the same session; a POSITIONAL call is explicitly held across days.
+INTRADAY_HORIZON = dt.timedelta(hours=7)
+POSITIONAL_HORIZON = dt.timedelta(days=5)
+
+
+def _open(cfg) -> Database:
+    return Database(cfg.database_url).connect()
+
+
+def cmd_login(args) -> int:
+    """One-time interactive Telegram login. You enter the code, not this process."""
+    client = reader._client()
+    print("Telegram will send a login code to your app. Enter it when prompted.")
+    with client:
+        me = client.get_me()
+        print(f"signed in as: {getattr(me, 'username', None) or getattr(me, 'first_name', '?')}")
+        print(f"session file: {reader.config()['session']}")
+    return 0
+
+
+def cmd_backfill(args) -> int:
+    cfg = EngineConfig.from_env()
+    db = _open(cfg)
+    store.ensure_schema(db)
+    sources = [args.source] if args.source else reader.config()["channels"]
+    if not sources:
+        print("no channel given: pass --source or set TIP_TG_CHANNELS", file=sys.stderr)
+        return 2
+    for src in sources:
+        since_id = 0 if args.all else store.last_msg_id(db, src)
+        msgs = reader.fetch(src, limit=args.limit, min_id=since_id)
+        stats = reader.ingest_messages(db, src, msgs)
+        print(f"{src}: fetched={len(msgs)} from_msg_id={since_id} -> {stats}")
+    return 0
+
+
+def cmd_watch(args) -> int:
+    cfg = EngineConfig.from_env()
+    db = _open(cfg)
+    store.ensure_schema(db)
+    sources = [args.source] if args.source else reader.config()["channels"]
+    print(f"watching {sources} every {args.interval}s; Ctrl-C to stop")
+    while True:
+        for src in sources:
+            try:
+                msgs = reader.fetch(src, limit=args.limit, min_id=store.last_msg_id(db, src))
+                if msgs:
+                    print(f"{dt.datetime.now(IST):%H:%M:%S} {src}: {reader.ingest_messages(db, src, msgs)}")
+            except Exception as exc:  # noqa: BLE001 - a poll failure must not end the watch
+                print(f"{dt.datetime.now(IST):%H:%M:%S} {src}: poll failed: {exc!r}", file=sys.stderr)
+        time.sleep(args.interval)
+
+
+def cmd_score(args) -> int:
+    cfg = EngineConfig.from_env()
+    db = _open(cfg)
+    store.ensure_schema(db)
+    rows = store.unscored_calls(db, args.source, limit=args.limit)
+    scored = []
+    for r in rows:
+        posted = r["posted_at"]
+        horizon = POSITIONAL_HORIZON if r["positional"] else INTRADAY_HORIZON
+        expiry = store.nearest_expiry(db, r["underlying"], posted.date(), r["month"])
+        quotes = []
+        if expiry is not None:
+            quotes = store.quotes_after(db, r["underlying"], float(r["strike"]), r["option_type"],
+                                        expiry, posted, posted + horizon)
+        s = score_call(
+            trigger=float(r["trigger_price"]) if r["trigger_price"] is not None else None,
+            stop_loss=float(r["stop_loss"]) if r["stop_loss"] is not None else None,
+            targets=[float(t) for t in (r["targets"] or [])],
+            quotes=quotes,
+            claimed_prices=store.claimed_prices(db, r["id"]),
+            signal_id=r["id"],
+            expiry=expiry,
+        )
+        store.save_score(db, s)
+        scored.append(s)
+    print(f"scored {len(scored)} call(s)")
+    print(json.dumps(summarise(scored), indent=2, default=str))
+    return 0
+
+
+def cmd_report(args) -> int:
+    cfg = EngineConfig.from_env()
+    db = _open(cfg)
+    rows = db.conn.execute(
+        """
+        SELECT s.posted_at, s.underlying, s.strike, s.option_type, s.label, s.positional,
+               s.trigger_price, s.stop_loss, s.targets,
+               c.ask_at_post, c.entry_gap_pct, c.entry_reachable, c.actual_max,
+               c.max_claimed, c.claim_exceeds_max, c.targets_hit, c.sl_hit_at,
+               c.realistic_return_pct, c.samples
+          FROM external_signals s
+          LEFT JOIN external_signal_scores c ON c.signal_id = s.id
+         WHERE (%s IS NULL OR s.source = %s)
+         ORDER BY s.posted_at DESC LIMIT %s
+        """,
+        (args.source, args.source, args.limit),
+    ).fetchall()
+    if not rows:
+        print("no calls logged yet")
+        return 0
+    head = (f"{'posted':16} {'contract':26} {'entry':>8} {'ask@post':>9} {'gap%':>7} "
+            f"{'max':>9} {'claimed':>9} {'T':>2} {'SL':>3} {'ret%':>7}")
+    print(head)
+    print("-" * len(head))
+    for r in rows:
+        contract = f"{r['underlying']} {r['strike']:.0f}{r['option_type']}" + (" P" if r["positional"] else "")
+        flag = "!" if r["claim_exceeds_max"] else " "
+        print(f"{r['posted_at']:%Y-%m-%d %H:%M} {contract:26} "
+              f"{(r['trigger_price'] or 0):>8.2f} {(r['ask_at_post'] or 0):>9.2f} "
+              f"{(r['entry_gap_pct'] or 0):>7.2f} {(r['actual_max'] or 0):>9.2f} "
+              f"{(r['max_claimed'] or 0):>8.2f}{flag} {r['targets_hit'] or 0:>2} "
+              f"{'Y' if r['sl_hit_at'] else '-':>3} {(r['realistic_return_pct'] or 0):>7.2f}")
+    print("\n! = the channel printed a price above anything the recorded chain showed.")
+    print("ret% is GROSS - round-trip costs on an index option run ~1.5-2.5% of premium.")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="external_cli")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("login")
+    for name in ("backfill", "watch", "score", "report"):
+        p = sub.add_parser(name)
+        p.add_argument("--source", default=None)
+        p.add_argument("--limit", type=int, default=500 if name in ("backfill", "watch") else 1000)
+        if name == "backfill":
+            p.add_argument("--all", action="store_true", help="re-read the whole channel, not just new messages")
+        if name == "watch":
+            p.add_argument("--interval", type=int, default=60)
+    args = ap.parse_args(argv)
+    fn = {"login": cmd_login, "backfill": cmd_backfill, "watch": cmd_watch,
+          "score": cmd_score, "report": cmd_report}[args.cmd]
+    return fn(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

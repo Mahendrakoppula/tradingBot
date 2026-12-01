@@ -218,4 +218,69 @@ CREATE TABLE IF NOT EXISTS kill_switch_events (
 );
 """
 
-MIGRATIONS: list[tuple[int, str]] = [(1, V1)]
+
+# --- v2: third-party signal logging (trading_bot/external) -------------------
+# Claims made by a tip channel, stored as posted so they can be scored against
+# option_chain_snapshots later. NOTHING here is ever executed: a message read
+# from a chat is data, not an instruction.
+V2 = """
+CREATE TABLE IF NOT EXISTS external_signals (
+    id              bigserial PRIMARY KEY,
+    source          text NOT NULL,
+    msg_id          bigint NOT NULL,
+    posted_at       timestamptz NOT NULL,
+    underlying      text NOT NULL,
+    strike          numeric(12,2) NOT NULL,
+    option_type     text NOT NULL,
+    month           text,
+    side            text NOT NULL,
+    trigger_price   numeric(12,2),
+    trigger_kind    text,
+    stop_loss       numeric(12,2),
+    targets         numeric(12,2)[] NOT NULL DEFAULT '{}',
+    label           text,
+    positional      boolean NOT NULL DEFAULT false,
+    raw             text NOT NULL,
+    UNIQUE (source, msg_id)
+);
+CREATE INDEX IF NOT EXISTS ext_sig_posted ON external_signals (posted_at);
+CREATE INDEX IF NOT EXISTS ext_sig_contract ON external_signals (underlying, strike, option_type);
+
+CREATE TABLE IF NOT EXISTS external_signal_updates (
+    id              bigserial PRIMARY KEY,
+    signal_id       bigint REFERENCES external_signals(id) ON DELETE CASCADE,
+    source          text NOT NULL,
+    msg_id          bigint NOT NULL,
+    posted_at       timestamptz NOT NULL,
+    claimed_price   numeric(12,2),
+    marker          text,
+    raw             text NOT NULL,
+    UNIQUE (source, msg_id)
+);
+CREATE INDEX IF NOT EXISTS ext_upd_signal ON external_signal_updates (signal_id);
+
+-- One row per scored call. Rewritten by `external_cli score`, never by the
+-- reader, so re-scoring after a data backfill is safe and idempotent.
+CREATE TABLE IF NOT EXISTS external_signal_scores (
+    signal_id           bigint PRIMARY KEY REFERENCES external_signals(id) ON DELETE CASCADE,
+    scored_at           timestamptz NOT NULL DEFAULT now(),
+    expiry              date,
+    ltp_at_post         numeric(12,2),
+    ask_at_post         numeric(12,2),
+    bid_at_post         numeric(12,2),
+    entry_gap_pct       numeric(8,3),
+    entry_reachable     boolean,
+    actual_max          numeric(12,2),
+    actual_min          numeric(12,2),
+    sl_hit_at           timestamptz,
+    targets_hit         int NOT NULL DEFAULT 0,
+    first_target_at     timestamptz,
+    max_claimed         numeric(12,2),
+    claim_exceeds_max   boolean,
+    realistic_return_pct numeric(8,3),
+    samples             int NOT NULL DEFAULT 0,
+    notes               jsonb NOT NULL DEFAULT '{}'::jsonb
+);
+"""
+
+MIGRATIONS: list[tuple[int, str]] = [(1, V1), (2, V2)]

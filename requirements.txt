@@ -4,3 +4,7 @@ python-dotenv>=1.0
 websocket-client>=1.7
 vaderSentiment>=3.3
 psycopg[binary]>=3.1
+# optional: only needed by trading_bot/external (tip-channel logging).
+# The engine and all three bots run without it; external_cli raises a clear
+# error if it is missing rather than failing at import time.
+telethon>=1.36
