@@ -1,6 +1,8 @@
 """CLI for logging and scoring third-party tip channels.
 
     python -m trading_bot.external_cli login                      # once, interactive
+    python -m trading_bot.external_cli pull  --source <chan> --out msgs.jsonl
+    python -m trading_bot.external_cli load  --in  msgs.jsonl
     python -m trading_bot.external_cli backfill --source <chan>
     python -m trading_bot.external_cli watch    --source <chan> --interval 60
     python -m trading_bot.external_cli score
@@ -8,12 +10,26 @@
 
 This never places an order. It records what a channel claimed and compares it
 with the option chain the engine recorded at the time.
+
+The commands split along the trust boundary, which is the point:
+
+  * `login` and `pull` need the Telegram session and NOTHING else - no
+    database, no credentials. They are meant to run on a personal machine,
+    so the session file never sits next to database access.
+  * `load`, `score` and `report` need the database and NOT the session. They
+    run on the server, where the option chain the engine recorded lives.
+  * `backfill` and `watch` need both. Convenient, but only use them somewhere
+    you are willing to keep an account credential.
+
+`load` is idempotent on (source, msg_id), so overlapping pulls are safe and
+no local cursor has to be kept.
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
 import json
+import pathlib
 import sys
 import time
 
@@ -60,6 +76,65 @@ def cmd_login(args) -> int:
         me = client.get_me()
         print(f"signed in as: {getattr(me, 'username', None) or getattr(me, 'first_name', '?')}")
         print(f"session file: {reader.config()['session']}")
+    return 0
+
+
+def cmd_pull(args) -> int:
+    """Fetch raw messages to a file. Needs the session; touches no database.
+
+    Deliberately keeps no cursor: it pulls the last --limit messages every
+    time and lets `load` discard what it already has. A cursor here would be
+    one more piece of state to lose, for no gain.
+    """
+    sources = _sources(args)
+    out = pathlib.Path(args.out)
+    written = 0
+    with out.open("w", encoding="utf-8") as fh:
+        for src in sources:
+            for m in reader.fetch(src, limit=args.limit, min_id=0):
+                fh.write(json.dumps({
+                    "source": src,
+                    "id": m["id"],
+                    "date": m["date"].isoformat(),
+                    "text": m["text"],
+                    "reply_to": m["reply_to"],
+                }, ensure_ascii=False) + '\n')
+                written += 1
+    print(f"wrote {written} message(s) from {sources} to {out}")
+    return 0
+
+
+def cmd_load(args) -> int:
+    """Ingest a file written by `pull`. Needs the database; no session.
+
+    The `source` label comes from the file rather than being re-checked
+    against TIP_TG_CHANNELS: the guard that matters is in reader.fetch, which
+    is what decides whose messages get read in the first place. By the time a
+    line is here it has already been read, and re-validating a label on the
+    server would only add an environment variable that can be forgotten.
+    """
+    cfg = EngineConfig.from_env()
+    db = _open(cfg)
+    store.ensure_schema(db)
+    by_source: dict[str, list[dict]] = {}
+    for line in pathlib.Path(args.infile).read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        by_source.setdefault(row["source"], []).append({
+            "id": row["id"],
+            "date": dt.datetime.fromisoformat(row["date"]),
+            "text": row.get("text") or "",
+            "reply_to": row.get("reply_to"),
+        })
+    if not by_source:
+        print("file is empty: nothing to load")
+        return 0
+    for src, msgs in by_source.items():
+        # ingest_messages needs oldest-first; Telegram ids rise with time, so
+        # sorting by id also makes concatenated pulls safe to load at once.
+        msgs.sort(key=lambda m: m["id"])
+        print(f"{src}: {len(msgs)} message(s) -> {reader.ingest_messages(db, src, msgs)}")
     return 0
 
 
@@ -164,6 +239,15 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="external_cli")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("login")
+
+    pull = sub.add_parser("pull")
+    pull.add_argument("--source", default=None)
+    pull.add_argument("--limit", type=int, default=500)
+    pull.add_argument("--out", default="tip_messages.jsonl")
+
+    load = sub.add_parser("load")
+    load.add_argument("--in", dest="infile", required=True)
+
     for name in ("backfill", "watch", "score", "report"):
         p = sub.add_parser(name)
         p.add_argument("--source", default=None)
@@ -173,7 +257,8 @@ def main(argv=None) -> int:
         if name == "watch":
             p.add_argument("--interval", type=int, default=60)
     args = ap.parse_args(argv)
-    fn = {"login": cmd_login, "backfill": cmd_backfill, "watch": cmd_watch,
+    fn = {"login": cmd_login, "pull": cmd_pull, "load": cmd_load,
+          "backfill": cmd_backfill, "watch": cmd_watch,
           "score": cmd_score, "report": cmd_report}[args.cmd]
     return fn(args)
 

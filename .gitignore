@@ -7,3 +7,9 @@ __pycache__/
 deploy/.tmp/
 research/data/
 research/reports/
+
+# Telegram: *.session is FULL ACCOUNT ACCESS, not a cache. Never commit it.
+*.session
+*.session-journal
+# Raw pulled messages: a verbatim copy of a private channel.
+tip_messages*.jsonl
