@@ -180,3 +180,62 @@ class TestTheHindsightCeiling:
         got = evaluate(cases, grid=[Rule(), Rule(stop_pct=20), Rule(take_pct=30)])
         assert got["upper_bound_with_hindsight"]["rules_with_positive_mean"] == 0
         assert got["upper_bound_with_hindsight"]["mean_net_pct"] < 0
+
+
+class TestTheShortSide:
+    """Selling the tipped contract is NOT the arithmetic mirror of buying it.
+    The seller receives the bid and buys back at the ask, so both sides pay
+    their own half of the spread and both sides pay costs."""
+
+    def test_the_short_pays_the_spread_too(self):
+        """If the short were scored as -1x the long, a wide spread would look
+        like free money on one side of it."""
+        quotes = [q(0, 100, bid=95, ask=105), q(30, 100, bid=95, ask=105)]
+        long_ret = net_return_pct(105.0, apply_rule(105.0, quotes, Rule()).exit_px)
+        short_ret = net_return_pct(95.0, apply_rule(95.0, quotes, Rule(), short=True).exit_px,
+                                   short=True)
+        assert long_ret < 0 and short_ret < 0, "an unchanged price loses on BOTH sides"
+
+    def test_a_short_profits_when_the_option_decays(self):
+        quotes = [q(0, 100, bid=99, ask=101), q(30, 40, bid=39, ask=41)]
+        fill = apply_rule(99.0, quotes, Rule(), short=True)
+        assert fill.exit_px == 41, "buy back at the ask"
+        assert net_return_pct(99.0, 41.0, short=True) > 50
+
+    def test_a_short_stop_triggers_on_a_RISE(self):
+        """The direction of risk inverts: a sold option is hurt by the price
+        going up. Scoring a short with a long's stop would show a stop that
+        never fires in exactly the trades that blow up."""
+        quotes = [q(0, 100, bid=99, ask=101), q(30, 130, bid=129, ask=131)]
+        fill = apply_rule(99.0, quotes, Rule(stop_pct=20), short=True)
+        assert fill.reason == "stop"
+        assert fill.exit_px >= 118.8, "bought back no cheaper than the stop level"
+
+    def test_a_short_take_triggers_on_a_FALL(self):
+        quotes = [q(0, 100, bid=99, ask=101), q(30, 70, bid=69, ask=71)]
+        fill = apply_rule(99.0, quotes, Rule(take_pct=20), short=True)
+        assert fill.reason == "take"
+
+    def test_a_short_does_not_stop_out_on_a_collapse(self):
+        """A collapse is the short's best case, not its stop."""
+        quotes = [q(0, 100, bid=99, ask=101), q(30, 10, bid=9, ask=11)]
+        fill = apply_rule(99.0, quotes, Rule(stop_pct=20), short=True)
+        assert fill.reason != "stop"
+
+    def test_run_rule_uses_the_short_entry_not_the_long_one(self):
+        base = dt.datetime(2026, 10, 1, 10, 0, tzinfo=IST)
+        case = Case(signal_id=1, posted_at=base, entry=105.0, entry_short=95.0,
+                    quotes=[q(0, 100, bid=95, ask=105), q(30, 50, bid=49, ask=51)])
+        got = run_rule([case], Rule(), short=True)
+        assert got["side"] == "short"
+        # from 95 received to 51 bought back = +46.3% gross, -2% costs
+        assert got["mean_net_pct"] == pytest.approx(44.3, abs=0.2)
+
+    def test_the_worst_case_is_reported_because_the_percentage_hides_it(self):
+        """A sold option's loss is unbounded while 'percent of premium
+        received' is not, so worst_pct has to be in the output."""
+        base = dt.datetime(2026, 10, 1, 10, 0, tzinfo=IST)
+        case = Case(signal_id=1, posted_at=base, entry=105.0, entry_short=95.0,
+                    quotes=[q(0, 100, bid=95, ask=105), q(30, 600, bid=595, ask=605)])
+        got = run_rule([case], Rule(), short=True)
+        assert got["worst_pct"] < -500

@@ -59,7 +59,8 @@ class Fill:
     held_min: float | None
 
 
-def apply_rule(entry: float, quotes: list[Quote], rule: Rule) -> Fill | None:
+def apply_rule(entry: float, quotes: list[Quote], rule: Rule,
+               short: bool = False) -> Fill | None:
     """Walk the recorded quotes once and return where this rule got out.
 
     Every assumption here is chosen so it cannot flatter the result:
@@ -67,49 +68,82 @@ def apply_rule(entry: float, quotes: list[Quote], rule: Rule) -> Fill | None:
       * A stop and a take crossed inside the SAME 5-minute bar is scored as the
         STOP. We cannot see the order within the gap, and assuming the good one
         first is how a backtest invents profit it would never have had.
-      * A stop fills at the worse of its level and the quoted bid - never
-        better than the level, and never better than what someone was bidding.
-      * A take fills at the worse of its level and the bid, for the same reason.
-      * Anything still open at the last sample is closed at that bid.
+      * A fill is never better than its own level, and never better than the
+        side of the book being traded against. A long exits into the BID and a
+        short buys back at the ASK, so both pay the spread, both ways.
+      * Anything still open at the last sample is closed at that price.
+
+    `short` flips the direction only. A short's stop is the price RISING by
+    stop_pct and its take is the price FALLING by take_pct, because the risk
+    on a sold option is the opposite of the risk on a bought one.
     """
     if not quotes or entry <= 0:
         return None
-    stop_px = entry * (1 - rule.stop_pct / 100.0) if rule.stop_pct else None
-    take_px = entry * (1 + rule.take_pct / 100.0) if rule.take_pct else None
+    if short:
+        # Selling: loss if it rises, profit if it decays.
+        stop_px = entry * (1 + rule.stop_pct / 100.0) if rule.stop_pct else None
+        take_px = entry * (1 - rule.take_pct / 100.0) if rule.take_pct else None
+    else:
+        stop_px = entry * (1 - rule.stop_pct / 100.0) if rule.stop_pct else None
+        take_px = entry * (1 + rule.take_pct / 100.0) if rule.take_pct else None
     start = quotes[0].ts
+
+    def closing(q: Quote) -> float:
+        """The price the position is closed at: a long sells into the bid, a
+        short buys back at the ask."""
+        return q.ask if short else q.bid
+
+    def worse(level: float, q: Quote) -> float:
+        """Never better than the level, never better than the book."""
+        return max(level, q.ask) if short else min(level, q.bid)
 
     for q in quotes:
         held = (q.ts - start).total_seconds() / 60.0
         if rule.time_stop_min is not None and held >= rule.time_stop_min:
-            return Fill(exit_px=q.bid, reason="time", held_min=held)
+            return Fill(exit_px=closing(q), reason="time", held_min=held)
         # Stop is tested before take: see the docstring.
-        if stop_px is not None and q.ltp <= stop_px:
-            return Fill(exit_px=min(stop_px, q.bid), reason="stop", held_min=held)
-        if take_px is not None and q.ltp >= take_px:
-            return Fill(exit_px=min(take_px, q.bid), reason="take", held_min=held)
+        if stop_px is not None and (q.ltp >= stop_px if short else q.ltp <= stop_px):
+            return Fill(exit_px=worse(stop_px, q), reason="stop", held_min=held)
+        if take_px is not None and (q.ltp <= take_px if short else q.ltp >= take_px):
+            return Fill(exit_px=worse(take_px, q), reason="take", held_min=held)
 
     last = quotes[-1]
-    return Fill(exit_px=last.bid, reason="eod",
+    return Fill(exit_px=closing(last), reason="eod",
                 held_min=(last.ts - start).total_seconds() / 60.0)
 
 
 def net_return_pct(entry: float, exit_px: float,
-                   cost_pct: float = ROUND_TRIP_COST_PCT) -> float:
+                   cost_pct: float = ROUND_TRIP_COST_PCT,
+                   short: bool = False) -> float:
     """Gross return minus round-trip cost. Net is the only number that decides
-    anything, so it is what the sweep ranks on."""
+    anything, so it is what the sweep ranks on.
+
+    For a short the denominator is the premium RECEIVED. That is the right unit
+    for comparing against the buyer of the same contract, but it is not the
+    capital at risk: a sold option is margined, and its loss is unbounded while
+    this percentage is not. Read it alongside `worst_pct`, never alone.
+    """
     if entry <= 0:
         return 0.0
-    return round((exit_px - entry) / entry * 100.0 - cost_pct, 3)
+    move = (entry - exit_px) if short else (exit_px - entry)
+    return round(move / entry * 100.0 - cost_pct, 3)
 
 
 @dataclass
 class Case:
-    """One logged call with the quotes needed to replay it."""
+    """One logged call with the quotes needed to replay it.
+
+    `entry` is the follower's fill (the worse of the quoted trigger and the
+    ask). `entry_short` is what a SELLER of the same contract would have
+    received at the same moment - the bid, not the ask - so the two sides are
+    not mirror images of one price and each pays its own half of the spread.
+    """
 
     signal_id: int
     posted_at: dt.datetime
     entry: float
     quotes: list[Quote]
+    entry_short: float | None = None
 
 
 def default_grid() -> list[Rule]:
@@ -127,20 +161,22 @@ def default_grid() -> list[Rule]:
 
 
 def run_rule(cases: list[Case], rule: Rule,
-             cost_pct: float = ROUND_TRIP_COST_PCT) -> dict:
+             cost_pct: float = ROUND_TRIP_COST_PCT, short: bool = False) -> dict:
     rets, reasons = [], {"stop": 0, "take": 0, "time": 0, "eod": 0}
     for c in cases:
-        fill = apply_rule(c.entry, c.quotes, rule)
+        entry = (c.entry_short if short else c.entry) or 0.0
+        fill = apply_rule(entry, c.quotes, rule, short=short)
         if fill is None:
             continue
         reasons[fill.reason] += 1
-        rets.append(net_return_pct(c.entry, fill.exit_px, cost_pct))
+        rets.append(net_return_pct(entry, fill.exit_px, cost_pct, short=short))
     if not rets:
         return {"rule": rule.label(), "calls": 0}
     rets.sort()
     wins = [r for r in rets if r > 0]
     return {
         "rule": rule.label(),
+        "side": "short" if short else "long",
         "stop_pct": rule.stop_pct,
         "take_pct": rule.take_pct,
         "time_stop_min": rule.time_stop_min,
@@ -164,7 +200,7 @@ def split_in_out(cases: list[Case]) -> tuple[list[Case], list[Case]]:
 
 
 def evaluate(cases: list[Case], grid: list[Rule] | None = None,
-             cost_pct: float = ROUND_TRIP_COST_PCT) -> dict:
+             cost_pct: float = ROUND_TRIP_COST_PCT, short: bool = False) -> dict:
     """Pick the best rule in-sample, then report it out-of-sample.
 
     Also reports how many rules beat the baseline out of sample, which is the
@@ -176,14 +212,14 @@ def evaluate(cases: list[Case], grid: list[Rule] | None = None,
         return {"error": "not enough calls to split"}
 
     baseline = Rule()  # no stop, no take, hold to the last sample
-    in_results = [r for r in (run_rule(in_s, g, cost_pct) for g in grid) if r.get("calls")]
+    in_results = [r for r in (run_rule(in_s, g, cost_pct, short) for g in grid) if r.get("calls")]
     in_results.sort(key=lambda r: r["mean_net_pct"], reverse=True)
     best_label = in_results[0]["rule"]
     best = next(g for g in grid if g.label() == best_label)
 
-    out_base = run_rule(out_s, baseline, cost_pct)
-    out_best = run_rule(out_s, best, cost_pct)
-    out_all = [r for r in (run_rule(out_s, g, cost_pct) for g in grid) if r.get("calls")]
+    out_base = run_rule(out_s, baseline, cost_pct, short)
+    out_best = run_rule(out_s, best, cost_pct, short)
+    out_all = [r for r in (run_rule(out_s, g, cost_pct, short) for g in grid) if r.get("calls")]
     beat_out = sum(1 for r in out_all if r["mean_net_pct"] > out_base["mean_net_pct"])
     # Ranking the TEST window by its own outcome is cheating and cannot be
     # traded. It is reported for one reason: it is an upper bound. If even the
@@ -192,6 +228,7 @@ def evaluate(cases: list[Case], grid: list[Rule] | None = None,
     out_all.sort(key=lambda r: r["mean_net_pct"], reverse=True)
     ceiling = out_all[0] if out_all else None
     return {
+        "side": "short" if short else "long",
         "upper_bound_with_hindsight": {
             "note": ("Best of the grid ranked ON the test window. NOT tradeable - "
                      "it uses the answer. Only meaningful as a ceiling: if this is "
@@ -206,7 +243,7 @@ def evaluate(cases: list[Case], grid: list[Rule] | None = None,
         "in_sample": {"calls": len(in_s),
                       "window": [min(c.posted_at for c in in_s).isoformat(),
                                  max(c.posted_at for c in in_s).isoformat()],
-                      "baseline": run_rule(in_s, baseline, cost_pct),
+                      "baseline": run_rule(in_s, baseline, cost_pct, short),
                       "best": in_results[0],
                       "runners_up": in_results[1:4]},
         "out_of_sample": {"calls": len(out_s),

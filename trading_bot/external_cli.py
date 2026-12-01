@@ -261,9 +261,12 @@ def cmd_sweep(args) -> int:
         trigger = float(r["trigger_price"]) if r["trigger_price"] is not None else None
         entry = max(trigger, quotes[0].ask) if trigger is not None else quotes[0].ask
         cases.append(sweep.Case(signal_id=r["id"], posted_at=posted,
-                                entry=entry, quotes=quotes))
+                                entry=entry, quotes=quotes,
+                                # a seller receives the bid, never the ask
+                                entry_short=quotes[0].bid))
     print(json.dumps({"replayable_calls": len(cases), "skipped": skipped,
-                      **sweep.evaluate(cases, cost_pct=args.cost)},
+                      **sweep.evaluate(cases, cost_pct=args.cost,
+                                       short=args.side == "short")},
                      indent=2, default=str))
     return 0
 
@@ -323,6 +326,8 @@ def main(argv=None) -> int:
     sw = sub.add_parser("sweep")
     sw.add_argument("--source", default=None)
     sw.add_argument("--limit", type=int, default=1000)
+    sw.add_argument("--side", choices=("long", "short"), default="long",
+                    help="long = follow the tip; short = sell the tipped contract")
     sw.add_argument("--cost", type=float, default=sweep.ROUND_TRIP_COST_PCT,
                     help="round-trip cost as %% of premium (default 2.0)")
 
