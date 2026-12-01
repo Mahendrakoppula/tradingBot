@@ -56,10 +56,11 @@ foreach ($line in Get-Content $cfgFile) {
 # Keep the session beside the config, not in the repo or the working directory.
 $env:TIP_TG_SESSION = Join-Path $cfgDir "tipreader.session"
 
-# -Channels is the command you run to LEARN the channel id, so it cannot
-# require it. Every other command must have it: it is the read guard.
+# Only a pull reads messages, so only a pull needs the read guard.
+# -Login and -Channels both run BEFORE the channel id can be known:
+# -Login is how you authenticate at all, -Channels is how you learn the id.
 $need = @("TIP_TG_API_ID", "TIP_TG_API_HASH")
-if (-not $Channels) { $need += "TIP_TG_CHANNELS" }
+if (-not ($Login -or $Channels)) { $need += "TIP_TG_CHANNELS" }
 foreach ($required in $need) {
     if (-not (Get-Item "env:$required" -ErrorAction SilentlyContinue)) {
         Write-Error "$required is not set in $cfgFile"
