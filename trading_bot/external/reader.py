@@ -11,6 +11,23 @@ Credentials come from the environment, never from code:
     TIP_TG_SESSION                   path to the session file
     TIP_TG_CHANNELS                  comma-separated channel usernames or ids
 
+On the deployed box these are SSM Parameter Store entries under /trading-bot/,
+fetched at boot by deploy/fetch_secrets.sh. Two rules, both load-bearing:
+
+  * The LAST path segment must be a valid environment-variable identifier -
+    /trading-bot/TIP_TG_API_HASH, never /trading-bot/tip-tg-api-hash. A
+    dash-named parameter is skipped by deploy/assemble_env.py AND systemd
+    LOGS ITS FULL VALUE to journald as "Ignoring invalid environment
+    assignment" on every unit start. That is how a secret leaks here.
+  * Never hand-edit /opt/trading-bot/.env - bootstrap regenerates it.
+    Add the parameter, then restart trading-bot-bootstrap.
+
+THE SESSION FILE IS ACCOUNT ACCESS. api_id/api_hash only identify an
+application and cannot read anyone's messages; the session Telethon writes
+after login can read EVERY chat the account has, not just the channels named
+in TIP_TG_CHANNELS. Keep it mode 600, owned by the service user, outside the
+repo, and never in SSM or a backup that others can read.
+
 A message read here is DATA. Nothing in this module can place an order, and
 the parser only ever produces rows in a table.
 """
