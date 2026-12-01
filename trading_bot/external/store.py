@@ -106,7 +106,9 @@ def unscored_calls(db, source: str | None = None, limit: int = 500) -> list[dict
     return db.conn.execute(
         """
         SELECT s.* FROM external_signals s
-         WHERE (%s IS NULL OR s.source = %s)
+         -- ::text is load-bearing: with a NULL parameter and no cast Postgres
+         -- cannot infer the type and raises IndeterminateDatatype.
+         WHERE (%s::text IS NULL OR s.source = %s::text)
          ORDER BY s.posted_at
          LIMIT %s
         """,

@@ -122,3 +122,26 @@ class TestLoad:
                             lambda: pytest.fail("load must not build a Telegram client"))
         seen = []
         assert self._run(pulled, monkeypatch, seen) == 0
+
+
+class TestOptionalSourceFilterIsCast:
+    """`WHERE (%s IS NULL OR col = %s)` with a None parameter makes Postgres
+    raise IndeterminateDatatype - it cannot infer the type of a bare NULL
+    placeholder. It fails only on the no-source path, which is the default,
+    and only against a real server, so no unit test caught it. This pins the
+    cast so the footgun cannot come back."""
+
+    def _sql_of(self, fn):
+        import inspect
+        return inspect.getsource(fn)
+
+    def test_unscored_calls_casts_the_optional_source(self):
+        from trading_bot.external import store
+        sql = self._sql_of(store.unscored_calls)
+        assert "%s::text IS NULL" in sql
+        assert "(%s IS NULL" not in sql
+
+    def test_report_casts_the_optional_source(self):
+        sql = self._sql_of(external_cli.cmd_report)
+        assert "%s::text IS NULL" in sql
+        assert "(%s IS NULL" not in sql

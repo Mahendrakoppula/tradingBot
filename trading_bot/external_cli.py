@@ -245,7 +245,8 @@ def cmd_report(args) -> int:
                c.realistic_return_pct, c.samples
           FROM external_signals s
           LEFT JOIN external_signal_scores c ON c.signal_id = s.id
-         WHERE (%s IS NULL OR s.source = %s)
+         -- ::text is load-bearing, see store.unscored_calls
+         WHERE (%s::text IS NULL OR s.source = %s::text)
          ORDER BY s.posted_at DESC LIMIT %s
         """,
         (args.source, args.source, args.limit),
