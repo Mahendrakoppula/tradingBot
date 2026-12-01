@@ -7,6 +7,7 @@
     python -m trading_bot.external_cli backfill --source <chan>
     python -m trading_bot.external_cli watch    --source <chan> --interval 60
     python -m trading_bot.external_cli score
+    python -m trading_bot.external_cli sweep                       # exit-rule replay
     python -m trading_bot.external_cli report
 
 This never places an order. It records what a channel claimed and compares it
@@ -36,7 +37,7 @@ import time
 
 from trading_bot.engine.config import EngineConfig
 from trading_bot.engine.db.dal import Database
-from trading_bot.external import reader, store
+from trading_bot.external import reader, store, sweep
 from trading_bot.external.score import score_call, summarise
 from trading_bot.timeutil import IST
 
@@ -233,6 +234,40 @@ def cmd_score(args) -> int:
     return 0
 
 
+def cmd_sweep(args) -> int:
+    """Replay alternative exit rules over the logged calls.
+
+    Uses the same pessimistic entry as scoring - the worse of the quoted
+    trigger and the ask already on screen - so the only thing being varied is
+    the exit. Reports out-of-sample, see trading_bot/external/sweep.py.
+    """
+    cfg = EngineConfig.from_env()
+    db = _open(cfg)
+    store.ensure_schema(db)
+    cases, skipped = [], {"no_expiry": 0, "no_quotes": 0}
+    for r in store.unscored_calls(db, args.source, limit=args.limit):
+        posted = r["posted_at"]
+        horizon = POSITIONAL_HORIZON if r["positional"] else INTRADAY_HORIZON
+        expiry = store.nearest_expiry(db, r["underlying"], posted.date(), r["month"],
+                                      day=r.get("expiry_day"))
+        if expiry is None:
+            skipped["no_expiry"] += 1
+            continue
+        quotes = store.quotes_after(db, r["underlying"], float(r["strike"]),
+                                    r["option_type"], expiry, posted, posted + horizon)
+        if not quotes:
+            skipped["no_quotes"] += 1
+            continue
+        trigger = float(r["trigger_price"]) if r["trigger_price"] is not None else None
+        entry = max(trigger, quotes[0].ask) if trigger is not None else quotes[0].ask
+        cases.append(sweep.Case(signal_id=r["id"], posted_at=posted,
+                                entry=entry, quotes=quotes))
+    print(json.dumps({"replayable_calls": len(cases), "skipped": skipped,
+                      **sweep.evaluate(cases, cost_pct=args.cost)},
+                     indent=2, default=str))
+    return 0
+
+
 def cmd_report(args) -> int:
     cfg = EngineConfig.from_env()
     db = _open(cfg)
@@ -285,6 +320,12 @@ def main(argv=None) -> int:
     load = sub.add_parser("load")
     load.add_argument("--in", dest="infile", required=True)
 
+    sw = sub.add_parser("sweep")
+    sw.add_argument("--source", default=None)
+    sw.add_argument("--limit", type=int, default=1000)
+    sw.add_argument("--cost", type=float, default=sweep.ROUND_TRIP_COST_PCT,
+                    help="round-trip cost as %% of premium (default 2.0)")
+
     for name in ("backfill", "watch", "score", "report"):
         p = sub.add_parser(name)
         p.add_argument("--source", default=None)
@@ -297,7 +338,7 @@ def main(argv=None) -> int:
     fn = {"login": cmd_login, "channels": cmd_channels,
           "pull": cmd_pull, "load": cmd_load,
           "backfill": cmd_backfill, "watch": cmd_watch,
-          "score": cmd_score, "report": cmd_report}[args.cmd]
+          "score": cmd_score, "sweep": cmd_sweep, "report": cmd_report}[args.cmd]
     return fn(args)
 
 
