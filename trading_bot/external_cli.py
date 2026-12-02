@@ -128,11 +128,15 @@ def cmd_pull(args) -> int:
     written = 0
     with out.open("w", encoding="utf-8") as fh:
         for src in sources:
+            # Stamped per source, at the moment that source was read, so the
+            # drift it measures is the feed's and not this loop's.
+            seen_at = dt.datetime.now(dt.timezone.utc).isoformat()
             for m in reader.fetch(src, limit=args.limit, min_id=0):
                 fh.write(json.dumps({
                     "source": src,
                     "id": m["id"],
                     "date": m["date"].isoformat(),
+                    "seen_at": seen_at,
                     "text": m["text"],
                     "reply_to": m["reply_to"],
                 }, ensure_ascii=False) + '\n')
@@ -161,6 +165,10 @@ def cmd_load(args) -> int:
         by_source.setdefault(row["source"], []).append({
             "id": row["id"],
             "date": dt.datetime.fromisoformat(row["date"]),
+            # Older pulls predate this field; without one there is nothing
+            # honest to record, so the sighting is simply not claimed.
+            "seen_at": (dt.datetime.fromisoformat(row["seen_at"])
+                        if row.get("seen_at") else None),
             "text": row.get("text") or "",
             "reply_to": row.get("reply_to"),
         })
@@ -172,6 +180,10 @@ def cmd_load(args) -> int:
         # sorting by id also makes concatenated pulls safe to load at once.
         msgs.sort(key=lambda m: m["id"])
         print(f"{src}: {len(msgs)} message(s) -> {reader.ingest_messages(db, src, msgs)}")
+        firsts = store.record_seen(
+            db, src, [(m["id"], m["date"], m["seen_at"]) for m in msgs if m["seen_at"]])
+        if firsts:
+            print(f"{src}: {firsts} message(s) sighted for the first time")
     return 0
 
 
@@ -325,7 +337,9 @@ def cmd_papertrade(args) -> int:
     since = dt.date.fromisoformat(args.since) if args.since else None
     rows = store.calls_for_paper(db, args.source, since=since, limit=args.limit)
 
-    trades = []
+    modes = ([paper.MECHANICAL, paper.OBEDIENT] if args.exit_mode == "both"
+             else [args.exit_mode])
+    books: dict[str, list] = {m: [] for m in modes}
     for r in rows:
         posted = r["posted_at"]
         horizon = POSITIONAL_HORIZON if r["positional"] else INTRADAY_HORIZON
@@ -335,21 +349,44 @@ def cmd_papertrade(args) -> int:
         if expiry is not None:
             quotes = store.quotes_after(db, r["underlying"], float(r["strike"]),
                                         r["option_type"], expiry, posted, posted + horizon)
-        t = paper.paper_trade(
-            signal_id=r["id"], posted_at=posted, underlying=r["underlying"],
-            strike=float(r["strike"]), option_type=r["option_type"],
-            trigger=float(r["trigger_price"]) if r["trigger_price"] is not None else None,
-            stop_loss=float(r["stop_loss"]) if r["stop_loss"] is not None else None,
-            targets=[float(x) for x in (r["targets"] or [])],
-            quotes=quotes, expiry=expiry, budget=args.budget,
-        )
-        store.save_paper_trade(db, t)
-        trades.append(t)
+        updates = [
+            paper.ChannelUpdate(
+                ts=u["posted_at"], marker=u["marker"],
+                claimed_price=(float(u["claimed_price"])
+                               if u["claimed_price"] is not None else None))
+            for u in store.channel_updates(db, r["id"])
+        ]
+        # Identical entries for both policies - that is what makes the
+        # comparison mean anything. Only the exit differs.
+        for mode in modes:
+            t = paper.paper_trade(
+                signal_id=r["id"], posted_at=posted, underlying=r["underlying"],
+                strike=float(r["strike"]), option_type=r["option_type"],
+                trigger=float(r["trigger_price"]) if r["trigger_price"] is not None else None,
+                stop_loss=float(r["stop_loss"]) if r["stop_loss"] is not None else None,
+                targets=[float(x) for x in (r["targets"] or [])],
+                quotes=quotes, expiry=expiry, exit_mode=mode, updates=updates,
+                budget=args.budget,
+            )
+            store.save_paper_trade(db, t)
+            books[mode].append(t)
 
-    print(f"took {sum(1 for t in trades if t.taken)} of {len(trades)} tip(s) blind")
-    print(json.dumps(paper.summarise(trades), indent=2, default=str))
-    print("\nper day:")
-    print(json.dumps(paper.by_day(trades), indent=2, default=str))
+    _WHAT = {paper.MECHANICAL: "the stop and target the call was posted with",
+             paper.OBEDIENT: "exit only when the channel says to"}
+    for mode, trades in books.items():
+        print(f"\n=== {mode.upper()}: {_WHAT[mode]} ===")
+        print(f"took {sum(1 for t in trades if t.taken)} of {len(trades)} tip(s) blind")
+        print(json.dumps(paper.summarise(trades), indent=2, default=str))
+        print("per day:")
+        print(json.dumps(paper.by_day(trades), indent=2, default=str))
+
+    if len(books) > 1:
+        print("\n=== same entries, two exit policies ===")
+        for mode, trades in books.items():
+            s = paper.summarise(trades)
+            print(f"  {mode:11} net Rs.{s.get('net_pnl_rs') or 0:>12,.2f}   "
+                  f"win {s.get('win_rate_pct') or 0:>5.1f}%   "
+                  f"pf {s.get('profit_factor') or 0:.3f}")
     return 0
 
 
@@ -358,7 +395,7 @@ def cmd_book(args) -> int:
     cfg = EngineConfig.from_env()
     db = _open(cfg)
     since = dt.date.fromisoformat(args.since) if args.since else None
-    rows = store.paper_ledger(db, since=since)
+    rows = store.paper_ledger(db, since=since, exit_mode=args.exit_mode)
     if not rows:
         print("the tip book is empty - run `papertrade` first")
         return 0
@@ -406,9 +443,16 @@ def main(argv=None) -> int:
     pt.add_argument("--since", default=None, help="only tips posted on or after YYYY-MM-DD")
     pt.add_argument("--budget", type=float, default=paper.DEFAULT_BUDGET_RS,
                     help="premium to spend per tip, whole lots (default 50000)")
+    pt.add_argument("--exit-mode", dest="exit_mode", default="both",
+                    choices=(paper.MECHANICAL, paper.OBEDIENT, "both"),
+                    help="mechanical = the call's own stop/target; "
+                         "obedient = exit only when the channel says to")
 
     bk = sub.add_parser("book")
     bk.add_argument("--since", default=None, help="only tips posted on or after YYYY-MM-DD")
+    bk.add_argument("--exit-mode", dest="exit_mode", default=paper.MECHANICAL,
+                    choices=(paper.MECHANICAL, paper.OBEDIENT),
+                    help="which exit policy's book to print")
 
     sw = sub.add_parser("sweep")
     sw.add_argument("--source", default=None)

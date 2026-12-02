@@ -207,3 +207,92 @@ class TestSummarise:
                             self._t(-50.0, day=3)])
         assert got["2026-12-02"] == {"trades": 1, "net_pnl_rs": 100.0, "wins": 1}
         assert got["2026-12-03"]["net_pnl_rs"] == -100.0
+
+
+def upd(minute, marker, claimed=None):
+    return paper.ChannelUpdate(ts=T0 + dt.timedelta(minutes=minute),
+                               marker=marker, claimed_price=claimed)
+
+
+class TestObedientExits:
+    """Following the channel's running commentary instead of the posted levels.
+
+    This is a different strategy over identical entries, and the thing that
+    would quietly break it is taking the channel's CLAIMED price as the fill -
+    it printed a price above anything the chain showed in 43% of its calls.
+    """
+
+    def _obedient(self, quotes, updates, **kw):
+        return trade(exit_mode=paper.OBEDIENT, quotes=quotes, updates=updates, **kw)
+
+    def test_it_exits_when_the_channel_says_so(self):
+        t = self._obedient([q(0, 100.0), q(5, 120.0), q(10, 150.0)],
+                           [upd(5, "ALL_DONE")])
+        assert t.exit_reason == "SAID_ALL_DONE"
+        assert t.exit_ts == T0 + dt.timedelta(minutes=5)
+        assert t.notes["channel_said"] == "ALL_DONE"
+
+    def test_it_fills_at_the_bid_not_at_the_price_the_channel_claimed(self):
+        """The whole point. Crediting the claim would score the channel's
+        marketing rather than its trading."""
+        t = self._obedient([q(0, 100.0), q(5, 120.0, bid=118.0, ask=122.0)],
+                           [upd(5, "ALL_DONE", claimed=180.0)])
+        assert t.exit_price == 118.0
+        assert t.notes["channel_claimed_price"] == 180.0
+        assert t.notes["filled_vs_claimed_pct"] == pytest.approx(-34.44, abs=0.01)
+
+    def test_the_posted_stop_is_ignored_in_this_mode(self):
+        """A member acting on the commentary does not act on the posted stop.
+        Honouring both would be a third strategy, not this one."""
+        t = self._obedient([q(0, 100.0), q(5, 50.0), q(10, 130.0, bid=129.0, ask=131.0)],
+                           [upd(10, "ALL_DONE")], stop_loss=90.0)
+        assert t.exit_reason == "SAID_ALL_DONE"
+        assert t.exit_price == 129.0
+
+    def test_a_non_exit_marker_does_not_close_the_trade(self):
+        """"Risk trail" and a bare price update are commentary, not an exit."""
+        t = self._obedient([q(0, 100.0), q(5, 120.0), q(30, 140.0, bid=139.0, ask=141.0)],
+                           [upd(5, "RISK_TRAIL"), upd(10, None, claimed=135.0)])
+        assert t.exit_reason == "HORIZON"
+        assert t.exit_price == 139.0
+
+    def test_silence_means_the_trade_runs_to_the_horizon(self):
+        t = self._obedient([q(0, 100.0), q(30, 70.0, bid=69.0, ask=71.0)], [])
+        assert t.exit_reason == "HORIZON"
+        assert t.notes["channel_never_said_exit"] is True
+        assert t.net_pnl < 0
+
+    def test_the_first_exit_instruction_wins(self):
+        t = self._obedient([q(0, 100.0), q(5, 110.0), q(10, 200.0)],
+                           [upd(5, "SAFE_BOOK"), upd(10, "ALL_DONE")])
+        assert t.exit_reason == "SAID_SAFE_BOOK"
+
+    def test_an_instruction_before_the_entry_sample_is_not_an_exit(self):
+        """A message that landed before we could even be filled cannot close a
+        position that did not exist."""
+        t = self._obedient([q(0, 100.0), q(30, 130.0, bid=129.0, ask=131.0)],
+                           [upd(0, "ALL_DONE")])
+        assert t.exit_reason == "HORIZON"
+
+    def test_an_instruction_after_the_last_sample_marks_out_instead(self):
+        """Filling at a price the chain never recorded would be invented."""
+        t = self._obedient([q(0, 100.0), q(10, 90.0, bid=89.0, ask=91.0)],
+                           [upd(90, "SL_HIT")])
+        assert t.exit_reason == "HORIZON"
+        assert t.notes["exit_said_after_last_sample"] == "SL_HIT"
+        assert t.exit_price == 89.0
+
+    def test_the_two_modes_share_an_entry_and_differ_only_on_the_exit(self):
+        """Identical entries is what makes the comparison mean anything."""
+        quotes = [q(0, 100.0, bid=99.0, ask=101.0), q(5, 85.0), q(10, 140.0, bid=139.0, ask=141.0)]
+        mech = trade(quotes=quotes, stop_loss=90.0, targets=[130.0])
+        obed = trade(quotes=quotes, stop_loss=90.0, targets=[130.0],
+                     exit_mode=paper.OBEDIENT, updates=[upd(10, "ALL_DONE")])
+        assert mech.entry_price == obed.entry_price == 101.0
+        assert mech.exit_reason == "STOP_LOSS" and obed.exit_reason == "SAID_ALL_DONE"
+        assert mech.net_pnl < 0 < obed.net_pnl
+
+    def test_the_mode_is_recorded_on_the_row(self):
+        """Two policies share one table, keyed on (signal_id, exit_mode)."""
+        assert trade(quotes=[q(0, 100.0)]).exit_mode == paper.MECHANICAL
+        assert self._obedient([q(0, 100.0)], []).exit_mode == paper.OBEDIENT

@@ -123,6 +123,9 @@ class PaperLoop(ShadowLoop):
         self._pending_exits: dict[str, tuple] = {}  # execution_id -> (record, position)
         self._reconciled = True
         self._eod_swept = False
+        # last chain observation already journaled per underlying, so a loop
+        # iteration that finds no new refresh does not write the same quotes twice
+        self._journaled_chain_at: dict[str, dt.datetime] = {}
         self.health = HealthMonitor(HealthThresholds(stale_tick_seconds=float(self.cfg.stale_tick_seconds) + 5.0,
                                                      max_clock_drift_seconds=float(self.cfg.clock_drift_seconds)),
                                     in_session=lambda now: in_session(now.astimezone(IST).time()))
@@ -162,6 +165,7 @@ class PaperLoop(ShadowLoop):
             for u, spot in list(self.last_spot.items()):
                 if self.chains.due(u, now):
                     self._refresh_chain(u, spot, now)
+                    self._journal_chain_refresh(u)
         self._health_tick(now)
 
     # --- §87 health -----------------------------------------------------------------------------
@@ -202,6 +206,31 @@ class PaperLoop(ShadowLoop):
             for q in c.quotes.values():
                 self.broker.set_quote(q.contract.token, q.bid, q.ask, q.ltp)
         return c
+
+    def _journal_chain_refresh(self, u: str) -> None:
+        """Persist the chain observation just taken, between 5m closes.
+
+        Without this the only chain rows that survive are the 5m closes, so a
+        stop or target touched and left inside a 5-minute gap is invisible to
+        every replay and every bit of research - and the engine's own exit
+        fills are judged against data up to 5 minutes stale. The quotes are
+        already in hand; this stops throwing four of every five away.
+
+        Timestamped at the OBSERVATION time, not `now`, so a reader asking
+        "what was on screen at 10:03" gets an answer that was really on screen
+        then. Off unless TECH_CHAIN_JOURNAL_SECONDS is set.
+        """
+        if not self.cfg.chain_journal_seconds or self.chains is None:
+            return
+        c = self.chains.caches.get(u)
+        if c is None or not c.quotes or c.last_refresh is None:
+            return
+        last = self._journaled_chain_at.get(u)
+        if last is not None and (c.last_refresh - last).total_seconds() < self.cfg.chain_journal_seconds:
+            return
+        self._journaled_chain_at[u] = c.last_refresh
+        self._journal(self.dal.insert_option_chain_snapshots, self.run_id, c.last_refresh, u,
+                      [q.as_dict() for q in c.quotes.values()])
 
     def _sync_fill_quotes(self, u: str, spot_now: float | None) -> None:
         """Push spot-advanced quotes to the broker so a fill cannot be priced at

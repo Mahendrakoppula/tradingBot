@@ -142,6 +142,12 @@ class EngineConfig:
     option_dte_fallback_max: int = 0  # monthly-only underlyings: nearest expiry up to this far (option_chain.expiries_to_quote)
     option_expiry_day_allowed: bool = False
     chain_refresh_seconds: int = 60
+    # Journal the chain cache every refresh, not only at the 5m bar close.
+    # 0 = off (5m close only). The cache is ALREADY refreshed every
+    # chain_refresh_seconds and the intermediate observations are thrown
+    # away, so this writes real data rather than interpolating any. It is
+    # what makes a stop or target touched between 5m closes visible at all.
+    chain_journal_seconds: int = 0
     fill_sync_to_spot: bool = True  # re-price the fill quote to the spot that triggered the order (see OptionQuote.advanced_to)
     chain_strikes_each_side: int = 6
     # phase 24: strategies that run the full pipeline and are journaled as valid
@@ -287,6 +293,7 @@ class EngineConfig:
             option_dte_fallback_max=_int("TECH_OPTION_DTE_FALLBACK_MAX", "0"),
             option_expiry_day_allowed=_bool("TECH_OPTION_EXPIRY_DAY_ALLOWED", "false"),
             chain_refresh_seconds=_int("TECH_CHAIN_REFRESH_SECONDS", "60"),
+            chain_journal_seconds=_int("TECH_CHAIN_JOURNAL_SECONDS", "0"),
             fill_sync_to_spot=_bool("TECH_FILL_SYNC_TO_SPOT", "true"),
             chain_strikes_each_side=_int("TECH_CHAIN_STRIKES_EACH_SIDE", "6"),
             shadow_strategies=_csv("TECH_SHADOW_STRATEGIES", ""),

@@ -80,13 +80,25 @@ class TestPull:
 
 
 class TestLoad:
-    def _run(self, path, monkeypatch, seen):
+    def _run(self, path, monkeypatch, seen, sightings=None):
         monkeypatch.setattr(external_cli, "_open", lambda cfg: "db")
         monkeypatch.setattr(external_cli.EngineConfig, "from_env", staticmethod(lambda: None))
         monkeypatch.setattr(external_cli.store, "ensure_schema", lambda db: None)
         monkeypatch.setattr(external_cli.reader, "ingest_messages",
                             lambda db, src, msgs: seen.append((src, msgs)) or {})
+        monkeypatch.setattr(external_cli.store, "record_seen",
+                            lambda db, src, rows: (sightings is not None
+                                                   and sightings.extend(rows)) or len(rows))
         return external_cli.cmd_load(Args(infile=str(path)))
+
+    def test_it_records_when_each_message_was_first_seen(self, pulled, monkeypatch):
+        """Loading must pass the sighting through, or live polling records
+        nothing a replay could not already work out."""
+        seen, sightings = [], []
+        assert self._run(pulled, monkeypatch, seen, sightings) == 0
+        assert [s[0] for s in sightings] == [102, 103, 104, 105]
+        posted, first_seen = sightings[0][1], sightings[0][2]
+        assert first_seen >= posted, "a message cannot be seen before it was posted"
 
     def test_it_ingests_what_pull_wrote(self, pulled, monkeypatch):
         seen = []
@@ -145,3 +157,53 @@ class TestOptionalSourceFilterIsCast:
         sql = self._sql_of(external_cli.cmd_report)
         assert "%s::text IS NULL" in sql
         assert "(%s IS NULL" not in sql
+
+
+class TestSeenAtPlumbing:
+    """`seen_at` is the only thing live polling records that a replay cannot.
+
+    It is worth nothing if the first sighting gets overwritten by a later
+    pull, or if an old pull without the field fabricates one, so both are
+    pinned here.
+    """
+
+    def test_pull_writes_the_moment_it_read_each_source(self, tmp_path, monkeypatch):
+        import datetime as dt
+        import json
+        import types
+
+        from trading_bot import external_cli
+
+        monkeypatch.setattr(external_cli.reader, "config",
+                            lambda: {"channels": ["-100123"]})
+        monkeypatch.setattr(external_cli.reader, "fetch",
+                            lambda src, limit, min_id: [
+                                {"id": 7, "date": dt.datetime(2026, 12, 2, 10, 0,
+                                                              tzinfo=dt.timezone.utc),
+                                 "text": "BUY NIFTY 25700 CE", "reply_to": None}])
+        out = tmp_path / "msgs.jsonl"
+        args = types.SimpleNamespace(source=None, limit=10, out=str(out))
+        assert external_cli.cmd_pull(args) == 0
+
+        row = json.loads(out.read_text(encoding="utf-8").strip())
+        assert "seen_at" in row
+        # a real timestamp, not the channel's own
+        assert dt.datetime.fromisoformat(row["seen_at"]).tzinfo is not None
+        assert row["seen_at"] != row["date"]
+
+    def test_the_first_sighting_survives_a_later_pull(self):
+        """ON CONFLICT DO NOTHING, not DO UPDATE. If a re-pull could rewrite
+        seen_at, a backdated message would erase the evidence against it."""
+        import pathlib
+        sql = pathlib.Path("trading_bot/external/store.py").read_text(encoding="utf-8")
+        body = sql.split("def record_seen")[1].split("def ")[0]
+        assert "ON CONFLICT (source, msg_id) DO NOTHING" in body
+        assert "DO UPDATE" not in body
+
+    def test_a_pull_without_seen_at_claims_nothing(self):
+        """Loading an older file must not invent a sighting time."""
+        import pathlib
+        src = pathlib.Path("trading_bot/external_cli.py").read_text(encoding="utf-8")
+        load = src.split("def cmd_load")[1].split("def cmd_backfill")[0]
+        assert 'if row.get("seen_at") else None' in load
+        assert 'if m["seen_at"]' in load

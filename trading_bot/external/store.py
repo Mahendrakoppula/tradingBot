@@ -233,12 +233,12 @@ def save_paper_trade(db, t) -> None:
     db.conn.execute(
         """
         INSERT INTO tip_paper_trades
-          (signal_id, posted_at, underlying, strike, option_type, expiry, lot_size,
-           lots, quantity, entry_ts, entry_price, exit_ts, exit_price, exit_reason,
-           stop_loss, target, gross_pnl, costs, net_pnl, return_pct, holding_minutes,
-           samples, skipped, notes)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-        ON CONFLICT (signal_id) DO UPDATE SET
+          (signal_id, exit_mode, posted_at, underlying, strike, option_type, expiry,
+           lot_size, lots, quantity, entry_ts, entry_price, exit_ts, exit_price,
+           exit_reason, stop_loss, target, gross_pnl, costs, net_pnl, return_pct,
+           holding_minutes, samples, skipped, notes)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        ON CONFLICT (signal_id, exit_mode) DO UPDATE SET
           traded_at = now(), posted_at = EXCLUDED.posted_at,
           underlying = EXCLUDED.underlying, strike = EXCLUDED.strike,
           option_type = EXCLUDED.option_type, expiry = EXCLUDED.expiry,
@@ -252,7 +252,7 @@ def save_paper_trade(db, t) -> None:
           holding_minutes = EXCLUDED.holding_minutes, samples = EXCLUDED.samples,
           skipped = EXCLUDED.skipped, notes = EXCLUDED.notes
         """,
-        (t.signal_id, t.posted_at, t.underlying, t.strike, t.option_type, t.expiry,
+        (t.signal_id, t.exit_mode, t.posted_at, t.underlying, t.strike, t.option_type, t.expiry,
          t.lot_size, t.lots, t.quantity, t.entry_ts, t.entry_price, t.exit_ts,
          t.exit_price, t.exit_reason, t.stop_loss, t.target, t.gross_pnl, t.costs,
          t.net_pnl, t.return_pct, t.holding_minutes, t.samples, t.skipped,
@@ -260,14 +260,70 @@ def save_paper_trade(db, t) -> None:
     )
 
 
-def paper_ledger(db, since: dt.date | None = None) -> list[dict]:
+def channel_updates(db, signal_id: int) -> list[dict]:
+    """Every follow-up message on a call, in order: the channel's own running
+    commentary, including when it declares the trade over."""
+    return db.conn.execute(
+        """
+        SELECT posted_at, marker, claimed_price FROM external_signal_updates
+         WHERE signal_id = %s
+         ORDER BY posted_at, msg_id
+        """,
+        (signal_id,),
+    ).fetchall()
+
+
+def paper_ledger(db, since: dt.date | None = None, exit_mode: str | None = None) -> list[dict]:
     """The book as stored, for reporting without re-running the replay."""
     return db.conn.execute(
         """
         SELECT p.*, s.raw, s.label FROM tip_paper_trades p
           JOIN external_signals s ON s.id = p.signal_id
          WHERE (%s::date IS NULL OR p.posted_at >= %s::date)
+           AND (%s::text IS NULL OR p.exit_mode = %s::text)
          ORDER BY p.posted_at
         """,
-        (since, since),
+        (since, since, exit_mode, exit_mode),
+    ).fetchall()
+
+
+def record_seen(db, source: str, rows: list[tuple[int, dt.datetime, dt.datetime]]) -> int:
+    """Record when each message was first observed, against its own timestamp.
+
+    DO NOTHING on conflict is the whole point: the first sighting is the
+    evidence, and a later pull of the same message must not overwrite it.
+    """
+    n = 0
+    for msg_id, posted_at, seen_at in rows:
+        got = db.conn.execute(
+            """
+            INSERT INTO tip_message_seen (source, msg_id, posted_at, seen_at)
+            VALUES (%s,%s,%s,%s)
+            ON CONFLICT (source, msg_id) DO NOTHING
+            RETURNING msg_id
+            """,
+            (source, msg_id, posted_at, seen_at),
+        ).fetchone()
+        n += 1 if got else 0
+    return n
+
+
+def seen_drift(db, limit: int = 20) -> list[dict]:
+    """Calls whose first sighting was well after the time stamped on them.
+
+    A large positive drift on a call means it reached us long after it claims
+    to have been posted. That is either a slow pull - which the poll interval
+    explains - or a message that was edited or inserted after the fact, which
+    the poll interval does not.
+    """
+    return db.conn.execute(
+        """
+        SELECT s.posted_at, m.seen_at, s.underlying, s.strike, s.option_type,
+               EXTRACT(epoch FROM m.seen_at - s.posted_at)::int drift_s
+          FROM external_signals s
+          JOIN tip_message_seen m ON m.source = s.source AND m.msg_id = s.msg_id
+         ORDER BY drift_s DESC
+         LIMIT %s
+        """,
+        (limit,),
     ).fetchall()

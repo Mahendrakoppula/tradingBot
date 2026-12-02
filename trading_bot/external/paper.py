@@ -68,6 +68,26 @@ DEFAULT_BUDGET_RS = 50_000.0
 
 RATES = CostRates.for_profile("nfo")
 
+# Markers that mean "this trade is over". The channel's own words, parsed in
+# external/parse.py. BOOK_PARTIAL and SAFE_BOOK are treated as a full exit:
+# modelling a half position would need a size the channel never states, and
+# guessing one would put a free parameter in the middle of the measurement.
+EXIT_MARKERS: frozenset[str] = frozenset({
+    "SL_HIT", "ALL_DONE", "TARGET_1", "TARGET_2", "TARGET_3",
+    "SAFE_BOOK", "BOOK_PARTIAL",
+})
+
+MECHANICAL, OBEDIENT = "mechanical", "obedient"
+
+
+@dataclass
+class ChannelUpdate:
+    """One follow-up message on a call."""
+
+    ts: dt.datetime
+    marker: str | None = None
+    claimed_price: float | None = None
+
 
 @dataclass
 class PaperTrade:
@@ -78,6 +98,7 @@ class PaperTrade:
     underlying: str
     strike: float
     option_type: str
+    exit_mode: str = MECHANICAL
     expiry: dt.date | None = None
     lot_size: int | None = None
     lots: int = 0
@@ -137,6 +158,44 @@ def _walk(entry: float, quotes: list[Quote], stop_loss: float | None,
     return last, last.bid, "HORIZON"
 
 
+def _walk_obedient(quotes: list[Quote], updates: list[ChannelUpdate],
+                   after: dt.datetime) -> tuple[Quote, float, str, dict]:
+    """Exit when the channel SAYS to, at the chain price when it said it.
+
+    This is full obedience: the stop and target the call was posted with are
+    ignored, because a member following the running commentary does not act on
+    them - they act on "SL gone" and "all targets done". The two policies are
+    different strategies over identical entries, which is the comparison.
+
+    The fill is the BID on the first chain sample at or after the message, NOT
+    the price the message claimed. The channel printed a price above anything
+    the chain ever showed in 43% of its calls, so taking its claim as a fill
+    would be scoring the channel's marketing rather than its trading. Both are
+    recorded so the gap is visible per trade.
+    """
+    notes: dict = {}
+    for u in updates:
+        if u.marker not in EXIT_MARKERS or u.ts <= after:
+            continue
+        at = next((q for q in quotes if q.ts >= u.ts), None)
+        if at is None:
+            # The instruction landed after the chain stopped being recorded
+            # for this contract - mark out at the last sample instead of
+            # pretending the exit happened at a price nobody saw.
+            notes["exit_said_after_last_sample"] = u.marker
+            break
+        notes["channel_said"] = u.marker
+        notes["said_at"] = u.ts.isoformat()
+        if u.claimed_price is not None:
+            notes["channel_claimed_price"] = u.claimed_price
+            notes["filled_vs_claimed_pct"] = round(
+                (at.bid - u.claimed_price) / u.claimed_price * 100.0, 2)
+        return at, at.bid, f"SAID_{u.marker}", notes
+    last = quotes[-1]
+    notes.setdefault("channel_never_said_exit", True)
+    return last, last.bid, "HORIZON", notes
+
+
 def paper_trade(
     *,
     signal_id: int,
@@ -149,6 +208,8 @@ def paper_trade(
     targets: list[float],
     quotes: list[Quote],
     expiry: dt.date | None = None,
+    exit_mode: str = MECHANICAL,
+    updates: list[ChannelUpdate] | None = None,
     budget: float = DEFAULT_BUDGET_RS,
     rates: CostRates = RATES,
 ) -> PaperTrade:
@@ -156,7 +217,7 @@ def paper_trade(
     ordered by time, starting at or after `posted_at`."""
     t = PaperTrade(signal_id=signal_id, posted_at=posted_at, underlying=underlying,
                    strike=strike, option_type=option_type, expiry=expiry,
-                   samples=len(quotes), stop_loss=stop_loss)
+                   exit_mode=exit_mode, samples=len(quotes), stop_loss=stop_loss)
 
     lot = lot_size_for(underlying)
     if lot is None:
@@ -199,7 +260,11 @@ def paper_trade(
         t.skipped = "unsizeable"
         return t
 
-    q, exit_px, reason = _walk(entry, quotes, stop_loss, target)
+    if exit_mode == OBEDIENT:
+        q, exit_px, reason, extra = _walk_obedient(quotes, updates or [], first.ts)
+        t.notes.update(extra)
+    else:
+        q, exit_px, reason = _walk(entry, quotes, stop_loss, target)
     if exit_px is None or exit_px <= 0:
         # A bid of zero is a contract nobody is buying. Exiting at 0 is the
         # honest answer for a dead option, so this only guards bad data.

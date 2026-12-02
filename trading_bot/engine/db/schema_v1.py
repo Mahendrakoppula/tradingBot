@@ -327,4 +327,38 @@ CREATE TABLE IF NOT EXISTS tip_paper_trades (
 CREATE INDEX IF NOT EXISTS tip_paper_posted ON tip_paper_trades (posted_at);
 """
 
-MIGRATIONS: list[tuple[int, str]] = [(1, V1), (2, V2), (3, V3), (4, V4)]
+V5 = """
+-- Two exit policies over the same tips, side by side. MECHANICAL honours the
+-- stop and target the call was posted with. OBEDIENT ignores them and exits
+-- only when the channel SAYS to - "SL gone", "all targets done", "safe book" -
+-- at the chain price when that message landed, not at the price it claimed.
+-- The channel printed a price above anything the chain ever showed in 43% of
+-- calls, so the difference between those two is the measurement.
+ALTER TABLE tip_paper_trades ADD COLUMN IF NOT EXISTS exit_mode text NOT NULL DEFAULT 'mechanical';
+-- The key becomes (signal_id, exit_mode) so both policies can hold a row for
+-- the same tip. Dropping the single-column key is what makes that possible.
+ALTER TABLE tip_paper_trades DROP CONSTRAINT IF EXISTS tip_paper_trades_pkey;
+CREATE UNIQUE INDEX IF NOT EXISTS tip_paper_signal_mode ON tip_paper_trades (signal_id, exit_mode);
+"""
+
+V6 = """
+-- When WE first saw a message, against the time the channel stamped on it.
+-- Kept apart from external_signals on purpose: this is an observation about
+-- the feed, not about the call, and it must survive even for messages that
+-- parse into nothing.
+--
+-- Why it is worth storing: posted_at is the channel's own claim. A message
+-- edited or backdated after the fact would still read as a clean, early call
+-- in every replay, and nothing else here could tell. The first sighting can.
+-- ON CONFLICT DO NOTHING keeps that FIRST sighting - a later pull of the same
+-- message must never overwrite it, or the evidence erases itself.
+CREATE TABLE IF NOT EXISTS tip_message_seen (
+    source      text NOT NULL,
+    msg_id      bigint NOT NULL,
+    posted_at   timestamptz NOT NULL,
+    seen_at     timestamptz NOT NULL,
+    PRIMARY KEY (source, msg_id)
+);
+"""
+
+MIGRATIONS: list[tuple[int, str]] = [(1, V1), (2, V2), (3, V3), (4, V4), (5, V5), (6, V6)]
