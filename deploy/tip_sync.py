@@ -65,6 +65,12 @@ def ssm_script(load_file: str) -> list[str]:
         f"{runner} load --in /tmp/tipsync/{load_file}",
         "echo '--- score ---'",
         f"{runner} score --limit 1000 | tail -20",
+        # The blind book: take every tip at face value and total it in rupees.
+        # Separate table, separate ledger, no gates - see external/paper.py.
+        "echo '--- papertrade (blind, every tip) ---'",
+        f"{runner} papertrade --limit 1000",
+        "echo '--- book ---'",
+        f"{runner} book | tail -40",
         # The verbatim channel copy does not stay on the box.
         "rm -rf /tmp/tipsync",
         "echo '--- done ---'",

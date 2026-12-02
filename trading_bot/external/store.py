@@ -206,3 +206,68 @@ def save_score(db, score: Score) -> None:
          score.max_claimed, score.claim_exceeds_max, score.realistic_return_pct,
          score.samples, __import__("json").dumps(score.notes)),
     )
+
+
+def calls_for_paper(db, source: str | None = None, since: dt.date | None = None,
+                    limit: int = 1000) -> list[dict]:
+    """Every logged call, newest last, optionally from a date onwards.
+
+    No WHERE on the paper table: re-running is an UPSERT, so a day whose chain
+    was still being journaled when the book first ran is corrected on the next
+    run rather than frozen at whatever was visible then.
+    """
+    return db.conn.execute(
+        """
+        SELECT s.* FROM external_signals s
+         WHERE (%s::text IS NULL OR s.source = %s::text)
+           AND (%s::date IS NULL OR s.posted_at >= %s::date)
+         ORDER BY s.posted_at
+         LIMIT %s
+        """,
+        (source, source, since, since, limit),
+    ).fetchall()
+
+
+def save_paper_trade(db, t) -> None:
+    """Upsert one blind paper trade, keyed on the tip it came from."""
+    db.conn.execute(
+        """
+        INSERT INTO tip_paper_trades
+          (signal_id, posted_at, underlying, strike, option_type, expiry, lot_size,
+           lots, quantity, entry_ts, entry_price, exit_ts, exit_price, exit_reason,
+           stop_loss, target, gross_pnl, costs, net_pnl, return_pct, holding_minutes,
+           samples, skipped, notes)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        ON CONFLICT (signal_id) DO UPDATE SET
+          traded_at = now(), posted_at = EXCLUDED.posted_at,
+          underlying = EXCLUDED.underlying, strike = EXCLUDED.strike,
+          option_type = EXCLUDED.option_type, expiry = EXCLUDED.expiry,
+          lot_size = EXCLUDED.lot_size, lots = EXCLUDED.lots,
+          quantity = EXCLUDED.quantity, entry_ts = EXCLUDED.entry_ts,
+          entry_price = EXCLUDED.entry_price, exit_ts = EXCLUDED.exit_ts,
+          exit_price = EXCLUDED.exit_price, exit_reason = EXCLUDED.exit_reason,
+          stop_loss = EXCLUDED.stop_loss, target = EXCLUDED.target,
+          gross_pnl = EXCLUDED.gross_pnl, costs = EXCLUDED.costs,
+          net_pnl = EXCLUDED.net_pnl, return_pct = EXCLUDED.return_pct,
+          holding_minutes = EXCLUDED.holding_minutes, samples = EXCLUDED.samples,
+          skipped = EXCLUDED.skipped, notes = EXCLUDED.notes
+        """,
+        (t.signal_id, t.posted_at, t.underlying, t.strike, t.option_type, t.expiry,
+         t.lot_size, t.lots, t.quantity, t.entry_ts, t.entry_price, t.exit_ts,
+         t.exit_price, t.exit_reason, t.stop_loss, t.target, t.gross_pnl, t.costs,
+         t.net_pnl, t.return_pct, t.holding_minutes, t.samples, t.skipped,
+         __import__("json").dumps(t.notes)),
+    )
+
+
+def paper_ledger(db, since: dt.date | None = None) -> list[dict]:
+    """The book as stored, for reporting without re-running the replay."""
+    return db.conn.execute(
+        """
+        SELECT p.*, s.raw, s.label FROM tip_paper_trades p
+          JOIN external_signals s ON s.id = p.signal_id
+         WHERE (%s::date IS NULL OR p.posted_at >= %s::date)
+         ORDER BY p.posted_at
+        """,
+        (since, since),
+    ).fetchall()

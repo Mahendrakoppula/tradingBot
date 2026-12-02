@@ -8,6 +8,8 @@
     python -m trading_bot.external_cli watch    --source <chan> --interval 60
     python -m trading_bot.external_cli score
     python -m trading_bot.external_cli sweep                       # exit-rule replay
+    python -m trading_bot.external_cli papertrade                  # take EVERY tip, blind
+    python -m trading_bot.external_cli book                        # the blind book, in rupees
     python -m trading_bot.external_cli report
 
 This never places an order. It records what a channel claimed and compares it
@@ -37,7 +39,7 @@ import time
 
 from trading_bot.engine.config import EngineConfig
 from trading_bot.engine.db.dal import Database
-from trading_bot.external import reader, store, sweep
+from trading_bot.external import paper, reader, store, sweep
 from trading_bot.external.score import score_call, summarise
 from trading_bot.timeutil import IST
 
@@ -309,6 +311,81 @@ def cmd_report(args) -> int:
     return 0
 
 
+def cmd_papertrade(args) -> int:
+    """Take every logged tip blind and write the result to its own book.
+
+    This is the deliberately unfiltered counterpart to `score`. Scoring asks
+    "was this call followable"; this asks "what would the account look like if
+    you had just done what it said, every time". Re-running is an upsert, so
+    the same day can be replayed after more chain data has landed.
+    """
+    cfg = EngineConfig.from_env()
+    db = _open(cfg)
+    store.ensure_schema(db)
+    since = dt.date.fromisoformat(args.since) if args.since else None
+    rows = store.calls_for_paper(db, args.source, since=since, limit=args.limit)
+
+    trades = []
+    for r in rows:
+        posted = r["posted_at"]
+        horizon = POSITIONAL_HORIZON if r["positional"] else INTRADAY_HORIZON
+        expiry = store.nearest_expiry(db, r["underlying"], posted.date(), r["month"],
+                                      day=r.get("expiry_day"))
+        quotes = []
+        if expiry is not None:
+            quotes = store.quotes_after(db, r["underlying"], float(r["strike"]),
+                                        r["option_type"], expiry, posted, posted + horizon)
+        t = paper.paper_trade(
+            signal_id=r["id"], posted_at=posted, underlying=r["underlying"],
+            strike=float(r["strike"]), option_type=r["option_type"],
+            trigger=float(r["trigger_price"]) if r["trigger_price"] is not None else None,
+            stop_loss=float(r["stop_loss"]) if r["stop_loss"] is not None else None,
+            targets=[float(x) for x in (r["targets"] or [])],
+            quotes=quotes, expiry=expiry, budget=args.budget,
+        )
+        store.save_paper_trade(db, t)
+        trades.append(t)
+
+    print(f"took {sum(1 for t in trades if t.taken)} of {len(trades)} tip(s) blind")
+    print(json.dumps(paper.summarise(trades), indent=2, default=str))
+    print("\nper day:")
+    print(json.dumps(paper.by_day(trades), indent=2, default=str))
+    return 0
+
+
+def cmd_book(args) -> int:
+    """Print the blind tip book as stored. Read-only, no replay."""
+    cfg = EngineConfig.from_env()
+    db = _open(cfg)
+    since = dt.date.fromisoformat(args.since) if args.since else None
+    rows = store.paper_ledger(db, since=since)
+    if not rows:
+        print("the tip book is empty - run `papertrade` first")
+        return 0
+
+    head = (f"{'posted':16} {'contract':24} {'qty':>5} {'entry':>8} {'exit':>8} "
+            f"{'why':>10} {'net Rs':>11} {'ret%':>7}")
+    print(head)
+    print("-" * len(head))
+    net = 0.0
+    for r in rows:
+        contract = f"{r['underlying']} {r['strike']:.0f}{r['option_type']}"
+        if r["skipped"]:
+            print(f"{r['posted_at']:%Y-%m-%d %H:%M} {contract:24} {'-':>5} "
+                  f"{'-':>8} {'-':>8} {r['skipped'][:10]:>10} {'-':>11} {'-':>7}")
+            continue
+        net += float(r["net_pnl"])
+        print(f"{r['posted_at']:%Y-%m-%d %H:%M} {contract:24} {r['quantity']:>5} "
+              f"{float(r['entry_price']):>8.2f} {float(r['exit_price']):>8.2f} "
+              f"{(r['exit_reason'] or '')[:10]:>10} {float(r['net_pnl']):>11,.2f} "
+              f"{float(r['return_pct']):>7.2f}")
+    print("-" * len(head))
+    print(f"{'NET':>77} {net:>11,.2f}")
+    print("\nPaper. Every tip taken at face value, no filtering. Costs included "
+          "(brokerage, STT, exchange, SEBI, stamp duty, GST) on whole lots.")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="external_cli")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -322,6 +399,16 @@ def main(argv=None) -> int:
 
     load = sub.add_parser("load")
     load.add_argument("--in", dest="infile", required=True)
+
+    pt = sub.add_parser("papertrade")
+    pt.add_argument("--source", default=None)
+    pt.add_argument("--limit", type=int, default=1000)
+    pt.add_argument("--since", default=None, help="only tips posted on or after YYYY-MM-DD")
+    pt.add_argument("--budget", type=float, default=paper.DEFAULT_BUDGET_RS,
+                    help="premium to spend per tip, whole lots (default 50000)")
+
+    bk = sub.add_parser("book")
+    bk.add_argument("--since", default=None, help="only tips posted on or after YYYY-MM-DD")
 
     sw = sub.add_parser("sweep")
     sw.add_argument("--source", default=None)
@@ -343,7 +430,8 @@ def main(argv=None) -> int:
     fn = {"login": cmd_login, "channels": cmd_channels,
           "pull": cmd_pull, "load": cmd_load,
           "backfill": cmd_backfill, "watch": cmd_watch,
-          "score": cmd_score, "sweep": cmd_sweep, "report": cmd_report}[args.cmd]
+          "score": cmd_score, "sweep": cmd_sweep, "report": cmd_report,
+          "papertrade": cmd_papertrade, "book": cmd_book}[args.cmd]
     return fn(args)
 
 

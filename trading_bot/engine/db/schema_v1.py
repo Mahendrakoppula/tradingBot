@@ -290,4 +290,41 @@ V3 = """
 ALTER TABLE external_signals ADD COLUMN IF NOT EXISTS expiry_day int;
 """
 
-MIGRATIONS: list[tuple[int, str]] = [(1, V1), (2, V2), (3, V3)]
+V4 = """
+-- The blind tip book. SEPARATE from executions/trade_results on purpose: that
+-- is the engine's own ledger of four trades, and mixing a tip-following
+-- experiment into it would destroy the only clean record there is. Nothing in
+-- the engine reads this table.
+CREATE TABLE IF NOT EXISTS tip_paper_trades (
+    signal_id       bigint PRIMARY KEY REFERENCES external_signals(id) ON DELETE CASCADE,
+    traded_at       timestamptz NOT NULL DEFAULT now(),
+    posted_at       timestamptz NOT NULL,
+    underlying      text NOT NULL,
+    strike          numeric(12,2) NOT NULL,
+    option_type     text NOT NULL,
+    expiry          date,
+    lot_size        integer,
+    lots            integer NOT NULL DEFAULT 0,
+    quantity        integer NOT NULL DEFAULT 0,
+    entry_ts        timestamptz,
+    entry_price     numeric(12,2),
+    exit_ts         timestamptz,
+    exit_price      numeric(12,2),
+    exit_reason     text,
+    stop_loss       numeric(12,2),
+    target          numeric(12,2),
+    gross_pnl       numeric(14,2),
+    costs           numeric(14,2),
+    net_pnl         numeric(14,2),
+    return_pct      numeric(10,3),
+    holding_minutes numeric(10,1),
+    samples         integer NOT NULL DEFAULT 0,
+    -- Why a tip could NOT be taken. Always a data reason, never a filter,
+    -- because a book that drops what it cannot price flatters what remains.
+    skipped         text,
+    notes           jsonb NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE INDEX IF NOT EXISTS tip_paper_posted ON tip_paper_trades (posted_at);
+"""
+
+MIGRATIONS: list[tuple[int, str]] = [(1, V1), (2, V2), (3, V3), (4, V4)]
