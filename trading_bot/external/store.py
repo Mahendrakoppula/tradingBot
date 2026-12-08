@@ -233,12 +233,12 @@ def save_paper_trade(db, t) -> None:
     db.conn.execute(
         """
         INSERT INTO tip_paper_trades
-          (signal_id, exit_mode, posted_at, underlying, strike, option_type, expiry,
+          (signal_id, exit_mode, stop_source, posted_at, underlying, strike, option_type, expiry,
            lot_size, lots, quantity, entry_ts, entry_price, exit_ts, exit_price,
            exit_reason, stop_loss, target, gross_pnl, costs, net_pnl, return_pct,
            holding_minutes, samples, skipped, notes)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-        ON CONFLICT (signal_id, exit_mode) DO UPDATE SET
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        ON CONFLICT (signal_id, exit_mode, stop_source) DO UPDATE SET
           traded_at = now(), posted_at = EXCLUDED.posted_at,
           underlying = EXCLUDED.underlying, strike = EXCLUDED.strike,
           option_type = EXCLUDED.option_type, expiry = EXCLUDED.expiry,
@@ -252,7 +252,7 @@ def save_paper_trade(db, t) -> None:
           holding_minutes = EXCLUDED.holding_minutes, samples = EXCLUDED.samples,
           skipped = EXCLUDED.skipped, notes = EXCLUDED.notes
         """,
-        (t.signal_id, t.exit_mode, t.posted_at, t.underlying, t.strike, t.option_type, t.expiry,
+        (t.signal_id, t.exit_mode, t.stop_source, t.posted_at, t.underlying, t.strike, t.option_type, t.expiry,
          t.lot_size, t.lots, t.quantity, t.entry_ts, t.entry_price, t.exit_ts,
          t.exit_price, t.exit_reason, t.stop_loss, t.target, t.gross_pnl, t.costs,
          t.net_pnl, t.return_pct, t.holding_minutes, t.samples, t.skipped,
@@ -273,7 +273,8 @@ def channel_updates(db, signal_id: int) -> list[dict]:
     ).fetchall()
 
 
-def paper_ledger(db, since: dt.date | None = None, exit_mode: str | None = None) -> list[dict]:
+def paper_ledger(db, since: dt.date | None = None, exit_mode: str | None = None,
+                 stop_source: str | None = None) -> list[dict]:
     """The book as stored, for reporting without re-running the replay."""
     return db.conn.execute(
         """
@@ -281,10 +282,55 @@ def paper_ledger(db, since: dt.date | None = None, exit_mode: str | None = None)
           JOIN external_signals s ON s.id = p.signal_id
          WHERE (%s::date IS NULL OR p.posted_at >= %s::date)
            AND (%s::text IS NULL OR p.exit_mode = %s::text)
+           AND (%s::text IS NULL OR p.stop_source = %s::text)
          ORDER BY p.posted_at
         """,
-        (since, since, exit_mode, exit_mode),
+        (since, since, exit_mode, exit_mode, stop_source, stop_source),
     ).fetchall()
+
+
+def candles_before(db, underlying: str, tf: str, before: dt.datetime,
+                   bars: int = 200) -> list[dict]:
+    """The underlying's last `bars` candles up to `before`, oldest first.
+
+    The cutoff is deliberately generous - `before` is the tip's own timestamp,
+    and excluding the bar that CONTAINS it is chartstop's job, not the
+    query's. Doing it here too would hide which layer enforces the rule.
+    """
+    rows = db.conn.execute(
+        """
+        SELECT ts, open, high, low, close, volume FROM candles
+         WHERE underlying = %s AND tf = %s AND ts <= %s AND complete
+         ORDER BY ts DESC LIMIT %s
+        """,
+        (underlying, tf, before, bars),
+    ).fetchall()
+    return [{"ts": r["ts"], "open": float(r["open"]), "high": float(r["high"]),
+             "low": float(r["low"]), "close": float(r["close"]),
+             "volume": int(r["volume"] or 0)} for r in reversed(rows)]
+
+
+def greeks_at(db, underlying: str, strike: float, option_type: str,
+              expiry: dt.date, at: dt.datetime) -> tuple[float | None, float | None]:
+    """(delta, gamma) from the first chain row at or after `at`.
+
+    These translate an underlying stop into a premium stop. They are READ, not
+    modelled: a delta guessed here would be the whole measurement. Missing
+    greeks therefore return (None, None) and the caller records a skip.
+    """
+    row = db.conn.execute(
+        """
+        SELECT delta, gamma FROM option_chain_snapshots
+         WHERE underlying = %s AND strike = %s AND option_type = %s AND expiry = %s
+           AND ts >= %s AND delta IS NOT NULL
+         ORDER BY ts LIMIT 1
+        """,
+        (underlying, strike, option_type, expiry, at),
+    ).fetchone()
+    if row is None:
+        return None, None
+    g = row["gamma"]
+    return float(row["delta"]), (float(g) if g is not None else None)
 
 
 def record_seen(db, source: str, rows: list[tuple[int, dt.datetime, dt.datetime]]) -> int:

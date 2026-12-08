@@ -67,8 +67,11 @@ def ssm_script(load_file: str) -> list[str]:
         f"{runner} score --limit 1000 | tail -20",
         # The blind book: take every tip at face value and total it in rupees.
         # Separate table, separate ledger, no gates - see external/paper.py.
-        "echo '--- papertrade (blind, every tip) ---'",
-        f"{runner} papertrade --limit 1000",
+        # Every tip, under every stop: the channel's own posted level, one
+        # derived from the target (the control), and one off the underlying's
+        # structure. Same entries, same costs - only the stop differs.
+        "echo '--- papertrade (blind, every tip, every stop) ---'",
+        f"{runner} papertrade --limit 1000 --stop-source all",
         "echo '--- book ---'",
         f"{runner} book | tail -40",
         # The verbatim channel copy does not stay on the box.

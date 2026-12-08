@@ -39,12 +39,17 @@ import time
 
 from trading_bot.engine.config import EngineConfig
 from trading_bot.engine.db.dal import Database
-from trading_bot.external import paper, reader, store, sweep
+from trading_bot.external import chartstop, paper, reader, store, sweep
 from trading_bot.external.score import score_call, summarise
 from trading_bot.timeutil import IST
 
 # How long after a call to keep looking for its outcome. Intraday calls resolve
 # the same session; a POSITIONAL call is explicitly held across days.
+# Candle timeframes the structural stop can be read from, and the minutes
+# each bar covers - needed to know when a bar has CLOSED, which is what
+# keeps the chart stop free of lookahead.
+_TF_MINUTES: dict[str, int] = {"1m": 1, "5m": 5, "30m": 30}
+
 INTRADAY_HORIZON = dt.timedelta(hours=7)
 POSITIONAL_HORIZON = dt.timedelta(days=5)
 
@@ -339,7 +344,16 @@ def cmd_papertrade(args) -> int:
 
     modes = ([paper.MECHANICAL, paper.OBEDIENT] if args.exit_mode == "both"
              else [args.exit_mode])
-    books: dict[str, list] = {m: [] for m in modes}
+    sources = (list(chartstop.STOP_SOURCES) if args.stop_source == "all"
+               else [args.stop_source])
+    # The obedient policy ignores the posted stop by construction, so pairing
+    # it with an alternative stop would score a stop nothing ever reads. It is
+    # only ever run on the channel, and the pair is dropped rather than
+    # silently producing a duplicate book under a different name.
+    plans = [(m, s) for m in modes for s in sources
+             if m == paper.MECHANICAL or s == chartstop.CHANNEL]
+    books: dict[tuple[str, str], list] = {p: [] for p in plans}
+    chart_misses: dict[str, int] = {}
     for r in rows:
         posted = r["posted_at"]
         horizon = POSITIONAL_HORIZON if r["positional"] else INTRADAY_HORIZON
@@ -356,37 +370,80 @@ def cmd_papertrade(args) -> int:
                                if u["claimed_price"] is not None else None))
             for u in store.channel_updates(db, r["id"])
         ]
-        # Identical entries for both policies - that is what makes the
-        # comparison mean anything. Only the exit differs.
-        for mode in modes:
+        # The chart stop is read off the UNDERLYING and translated through the
+        # greeks recorded for this contract. Computed once per tip, outside
+        # the plan loop, because it depends on neither the exit policy nor
+        # anything the book decides - only on the chart up to the tip.
+        chart_px, chart_notes = None, None
+        if chartstop.CHART in sources and quotes:
+            entry_px = paper.entry_for(
+                float(r["trigger_price"]) if r["trigger_price"] is not None else None,
+                quotes[0].ask)
+            cs = chartstop.structural_stop(
+                store.candles_before(db, r["underlying"], args.chart_tf, posted,
+                                     bars=args.chart_bars),
+                posted, r["option_type"], tf_minutes=_TF_MINUTES[args.chart_tf])
+            if cs is None:
+                chart_misses["no_chart"] = chart_misses.get("no_chart", 0) + 1
+            else:
+                delta, gamma = store.greeks_at(db, r["underlying"], float(r["strike"]),
+                                               r["option_type"], expiry, posted)
+                if delta is None:
+                    chart_misses["no_greeks"] = chart_misses.get("no_greeks", 0) + 1
+                else:
+                    # The spread at the fill is the floor on a believable
+                    # stop: closer than that and you are through it on entry.
+                    chart_px = chartstop.to_premium(
+                        cs, r["option_type"], entry_px, delta, gamma,
+                        min_distance=max(0.0, quotes[0].ask - quotes[0].bid))
+                    chart_notes = dict(cs.notes, basis=cs.basis, atr=cs.atr,
+                                       stop_atr=cs.stop_atr,
+                                       underlying_stop=cs.underlying_stop)
+                    key = f"basis_{cs.basis}" if chart_px is not None else "inside_spread"
+                    chart_misses[key] = chart_misses.get(key, 0) + 1
+
+        # Identical entries across every plan - that is what makes the
+        # comparison mean anything. Only the stop and the exit differ.
+        for mode, source in plans:
             t = paper.paper_trade(
                 signal_id=r["id"], posted_at=posted, underlying=r["underlying"],
                 strike=float(r["strike"]), option_type=r["option_type"],
                 trigger=float(r["trigger_price"]) if r["trigger_price"] is not None else None,
                 stop_loss=float(r["stop_loss"]) if r["stop_loss"] is not None else None,
                 targets=[float(x) for x in (r["targets"] or [])],
-                quotes=quotes, expiry=expiry, exit_mode=mode, updates=updates,
-                budget=args.budget,
+                quotes=quotes, expiry=expiry, exit_mode=mode, stop_source=source,
+                chart_premium_stop=chart_px, chart_notes=chart_notes,
+                rcap_rr=args.rcap_rr, updates=updates, budget=args.budget,
             )
             store.save_paper_trade(db, t)
-            books[mode].append(t)
+            books[(mode, source)].append(t)
 
-    _WHAT = {paper.MECHANICAL: "the stop and target the call was posted with",
+    _WHAT = {paper.MECHANICAL: "the posted stop and target",
              paper.OBEDIENT: "exit only when the channel says to"}
-    for mode, trades in books.items():
-        print(f"\n=== {mode.upper()}: {_WHAT[mode]} ===")
+    _STOP = {chartstop.CHANNEL: "stop as posted by the channel",
+             chartstop.RCAP: f"stop derived from the target at {args.rcap_rr}R",
+             chartstop.CHART: f"stop from the underlying's {args.chart_tf} structure"}
+    for (mode, source), trades in books.items():
+        print(f"\n=== {mode.upper()} / {source.upper()}: {_WHAT[mode]}, {_STOP[source]} ===")
         print(f"took {sum(1 for t in trades if t.taken)} of {len(trades)} tip(s) blind")
         print(json.dumps(paper.summarise(trades), indent=2, default=str))
         print("per day:")
         print(json.dumps(paper.by_day(trades), indent=2, default=str))
 
+    if chart_misses:
+        print("\n=== where the chart stop came from ===")
+        for k, n in sorted(chart_misses.items(), key=lambda kv: -kv[1]):
+            print(f"  {k:18} {n}")
+
     if len(books) > 1:
-        print("\n=== same entries, two exit policies ===")
-        for mode, trades in books.items():
+        print("\n=== same entries, one row per plan ===")
+        for (mode, source), trades in books.items():
             s = paper.summarise(trades)
-            print(f"  {mode:11} net Rs.{s.get('net_pnl_rs') or 0:>12,.2f}   "
+            print(f"  {mode:11} {source:8} net Rs.{s.get('net_pnl_rs') or 0:>12,.2f}   "
                   f"win {s.get('win_rate_pct') or 0:>5.1f}%   "
                   f"pf {s.get('profit_factor') or 0:.3f}")
+        print("\nSame tips, same fills, same costs. The only difference is "
+              "where the trade is abandoned.")
     return 0
 
 
@@ -395,7 +452,8 @@ def cmd_book(args) -> int:
     cfg = EngineConfig.from_env()
     db = _open(cfg)
     since = dt.date.fromisoformat(args.since) if args.since else None
-    rows = store.paper_ledger(db, since=since, exit_mode=args.exit_mode)
+    rows = store.paper_ledger(db, since=since, exit_mode=args.exit_mode,
+                              stop_source=args.stop_source)
     if not rows:
         print("the tip book is empty - run `papertrade` first")
         return 0
@@ -447,12 +505,27 @@ def main(argv=None) -> int:
                     choices=(paper.MECHANICAL, paper.OBEDIENT, "both"),
                     help="mechanical = the call's own stop/target; "
                          "obedient = exit only when the channel says to")
+    pt.add_argument("--stop-source", dest="stop_source", default=chartstop.CHANNEL,
+                    choices=(*chartstop.STOP_SOURCES, "all"),
+                    help="channel = the stop as posted; rcap = derived from the "
+                         "target; chart = the underlying's structure")
+    pt.add_argument("--rcap-rr", dest="rcap_rr", type=float, default=1.0,
+                    help="reward:risk for the rcap stop (1.0 = risk what you "
+                         "intend to make)")
+    pt.add_argument("--chart-tf", dest="chart_tf", default="5m",
+                    choices=tuple(_TF_MINUTES),
+                    help="underlying timeframe the structural stop is read from")
+    pt.add_argument("--chart-bars", dest="chart_bars", type=int, default=200,
+                    help="how many bars of history to read before each tip")
 
     bk = sub.add_parser("book")
     bk.add_argument("--since", default=None, help="only tips posted on or after YYYY-MM-DD")
     bk.add_argument("--exit-mode", dest="exit_mode", default=paper.MECHANICAL,
                     choices=(paper.MECHANICAL, paper.OBEDIENT),
                     help="which exit policy's book to print")
+    bk.add_argument("--stop-source", dest="stop_source", default=chartstop.CHANNEL,
+                    choices=chartstop.STOP_SOURCES,
+                    help="which stop source's book to print")
 
     sw = sub.add_parser("sweep")
     sw.add_argument("--source", default=None)

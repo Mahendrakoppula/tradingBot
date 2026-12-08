@@ -361,4 +361,17 @@ CREATE TABLE IF NOT EXISTS tip_message_seen (
 );
 """
 
-MIGRATIONS: list[tuple[int, str]] = [(1, V1), (2, V2), (3, V3), (4, V4), (5, V5), (6, V6)]
+V7 = """
+-- Where a paper row's stop came from, so the same entries can be scored under
+-- different stops and compared. 'channel' is the tip's own posted level and
+-- stays the default, which keeps every existing row meaning what it meant.
+-- 'rcap' derives the stop from the target, 'chart' from the underlying's
+-- structure. The unique key grows a third column rather than being replaced,
+-- because a tip now has one row per (exit policy, stop source) pair.
+ALTER TABLE tip_paper_trades ADD COLUMN IF NOT EXISTS stop_source text NOT NULL DEFAULT 'channel';
+DROP INDEX IF EXISTS tip_paper_signal_mode;
+CREATE UNIQUE INDEX IF NOT EXISTS tip_paper_signal_mode_stop
+    ON tip_paper_trades (signal_id, exit_mode, stop_source);
+"""
+
+MIGRATIONS: list[tuple[int, str]] = [(1, V1), (2, V2), (3, V3), (4, V4), (5, V5), (6, V6), (7, V7)]

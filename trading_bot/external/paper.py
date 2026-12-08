@@ -45,6 +45,7 @@ import datetime as dt
 from dataclasses import dataclass, field
 
 from trading_bot.costs import CostRates
+from trading_bot.external.chartstop import CHANNEL, CHART, RCAP, rcap_stop
 from trading_bot.external.score import Quote
 
 # Index option lot sizes, read from the Angel One scrip master on 2026-12-02
@@ -99,6 +100,7 @@ class PaperTrade:
     strike: float
     option_type: str
     exit_mode: str = MECHANICAL
+    stop_source: str = CHANNEL
     expiry: dt.date | None = None
     lot_size: int | None = None
     lots: int = 0
@@ -134,6 +136,18 @@ def size_it(entry: float, lot: int, budget: float = DEFAULT_BUDGET_RS) -> int:
     if entry <= 0 or lot <= 0:
         return 0
     return max(1, int(budget // (entry * lot)))
+
+
+def entry_for(trigger: float | None, ask: float) -> float:
+    """The fill. You buy at the ask, and a trigger quoted below the market does
+    not get you a cheaper one.
+
+    Shared so the chart stop is translated from the SAME entry the book fills
+    at. Recomputing it at the call site would let the two drift apart, and a
+    stop measured from a different entry than the trade is a silent error that
+    looks like a result.
+    """
+    return max(trigger, ask) if trigger is not None else ask
 
 
 def _walk(entry: float, quotes: list[Quote], stop_loss: float | None,
@@ -209,15 +223,27 @@ def paper_trade(
     quotes: list[Quote],
     expiry: dt.date | None = None,
     exit_mode: str = MECHANICAL,
+    stop_source: str = CHANNEL,
+    chart_premium_stop: float | None = None,
+    chart_notes: dict | None = None,
+    rcap_rr: float = 1.0,
     updates: list[ChannelUpdate] | None = None,
     budget: float = DEFAULT_BUDGET_RS,
     rates: CostRates = RATES,
 ) -> PaperTrade:
     """Take one tip at face value. `quotes` must already be the right contract,
-    ordered by time, starting at or after `posted_at`."""
+    ordered by time, starting at or after `posted_at`.
+
+    `stop_source` picks WHERE the stop comes from - the channel's posted level,
+    one derived from the target (rcap), or one read off the underlying's chart
+    (chart, computed by external.chartstop and passed in as a premium level).
+    Entries, sizing and costs are identical across all three, so a difference
+    in the result is a difference in the stop and nothing else.
+    """
     t = PaperTrade(signal_id=signal_id, posted_at=posted_at, underlying=underlying,
                    strike=strike, option_type=option_type, expiry=expiry,
-                   exit_mode=exit_mode, samples=len(quotes), stop_loss=stop_loss)
+                   exit_mode=exit_mode, stop_source=stop_source, samples=len(quotes),
+                   stop_loss=stop_loss)
 
     lot = lot_size_for(underlying)
     if lot is None:
@@ -232,8 +258,7 @@ def paper_trade(
         return t
 
     first = quotes[0]
-    # You buy at the ask, and a trigger below the market does not lower it.
-    entry = max(trigger, first.ask) if trigger is not None else first.ask
+    entry = entry_for(trigger, first.ask)
     if entry <= 0:
         t.skipped = "no_tradeable_ask"
         return t
@@ -253,6 +278,37 @@ def paper_trade(
     elif targets and target != float(targets[0]):
         t.notes["target_1_below_entry"] = True
     t.target = target
+
+    # Where the stop comes from. The channel's own level is the default and
+    # the thing being tested against; the alternatives REPLACE it, and the
+    # level they replaced is kept in notes so any row can be audited back to
+    # what the channel actually posted.
+    if stop_source == RCAP:
+        t.notes["channel_stop_was"] = stop_loss
+        stop_loss = rcap_stop(entry, target, rcap_rr)
+        t.notes["rcap_rr"] = rcap_rr
+        if stop_loss is None:
+            # No target to derive from. This is the call shape the blind book
+            # sized largest and could never exit, so it is recorded, not hidden.
+            t.notes["no_target_for_rcap"] = True
+    elif stop_source == CHART:
+        t.notes["channel_stop_was"] = stop_loss
+        # The chart stop's provenance travels WITH the row - which swing it
+        # anchored to, the ATR at the time, whether a clamp or the gamma
+        # vertex bound. Printing it to a console and storing only the number
+        # would leave every chart row unauditable after the run.
+        if chart_notes:
+            t.notes.update({f"chart_{k}": v for k, v in chart_notes.items()})
+        stop_loss = chart_premium_stop
+        if stop_loss is None:
+            t.notes["no_chart_stop"] = True
+        elif stop_loss >= entry:
+            # A structural stop at or above the fill is not a stop. It happens
+            # when the entry was already gone and we paid well past the chart's
+            # reference, so there is no room left between fill and invalidation.
+            t.notes["chart_stop_above_entry"] = round(stop_loss, 2)
+            stop_loss = None
+    t.stop_loss = stop_loss
 
     t.lots = size_it(entry, lot, budget)
     t.quantity = t.lots * lot
