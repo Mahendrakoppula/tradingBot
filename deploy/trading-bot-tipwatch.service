@@ -1,0 +1,56 @@
+[Unit]
+Description=Tip channel watcher (READ-ONLY: ingests channel messages, places no orders)
+After=network-online.target trading-bot-bootstrap.service postgresql.service
+Wants=network-online.target postgresql.service
+Requires=trading-bot-bootstrap.service
+
+[Service]
+Type=simple
+User=tradingbot
+Group=tradingbot
+WorkingDirectory=/opt/trading-bot
+EnvironmentFile=/opt/trading-bot/.env
+# --until makes this exit 0 at 15:40 IST. That clean exit is the whole point
+# of Restart=on-failure here: the end of the session is not a failure, so the
+# unit stays stopped until tomorrow's timer, while a real crash still comes
+# back. Bounding it with RuntimeMaxSec instead would read as a failure and
+# restart-loop all night against Telegram's rate limits.
+ExecStart=/opt/trading-bot/.venv/bin/python -m trading_bot.external_cli watch --interval 60 --until 15:40
+Restart=on-failure
+RestartSec=30
+# t3.micro, 1 GB, shared with PostgreSQL and the technical engine (capped at
+# 600M). Telethon plus one psycopg connection is small; cap it anyway so a
+# leak here can never be what takes the database down.
+MemoryMax=200M
+TimeoutStopSec=30
+
+# THE SESSION FILE IS FULL ACCOUNT ACCESS. api_id/api_hash only identify an
+# application; the session Telethon writes can read every chat the account
+# can see. Two things keep that bounded, and both matter:
+#   * reader.check_source() refuses any chat outside TIP_TG_CHANNELS, so even
+#     with this session the code cannot read anything but the whitelisted
+#     channel.
+#   * the hardening below means a compromise of THIS unit does not hand over
+#     the rest of the box.
+# The file itself must be mode 600, owned by tradingbot, and must never be
+# copied to S3, SSM, or a backup.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/trading-bot/state
+# Telethon's session is SQLite, so it writes -wal/-journal siblings into the
+# directory above. The leading '-' means "ignore if absent": a local libpq
+# connection over a unix socket needs write access to the socket, which
+# ProtectSystem=strict would otherwise deny. Harmless when the DSN is TCP.
+ReadWritePaths=-/var/run/postgresql
+ReadWritePaths=-/run/postgresql
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

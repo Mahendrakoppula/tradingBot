@@ -126,6 +126,12 @@ jobs:
               z.write('deploy/trading-bot-engine-review.timer', 'deploy/trading-bot-engine-review.timer')
               z.write('deploy/trading-bot-momentum.service', 'deploy/trading-bot-momentum.service')
               z.write('deploy/trading-bot-momentum.timer', 'deploy/trading-bot-momentum.timer')
+              # tip channel watcher + book marker (READ-ONLY, PAPER ONLY) -
+              # gated by TIP_WATCH_ENABLED in config.env
+              z.write('deploy/trading-bot-tipwatch.service', 'deploy/trading-bot-tipwatch.service')
+              z.write('deploy/trading-bot-tipwatch.timer', 'deploy/trading-bot-tipwatch.timer')
+              z.write('deploy/trading-bot-tipmark.service', 'deploy/trading-bot-tipmark.service')
+              z.write('deploy/trading-bot-tipmark.timer', 'deploy/trading-bot-tipmark.timer')
               # MCX crude-oil spike (shadow-only, own unit + database; enabled by deploy/mcx.env)
               z.write('deploy/mcx.env', 'deploy/mcx.env')
               z.write('deploy/trading-bot-mcx.service', 'deploy/trading-bot-mcx.service')
@@ -197,6 +203,11 @@ jobs:
               'cp /opt/trading-bot/deploy/trading-bot-engine-review.timer /etc/systemd/system/trading-bot-engine-review.timer',
               'cp /opt/trading-bot/deploy/trading-bot-momentum.service /etc/systemd/system/trading-bot-momentum.service',
               'cp /opt/trading-bot/deploy/trading-bot-momentum.timer /etc/systemd/system/trading-bot-momentum.timer',
+              'cp /opt/trading-bot/deploy/trading-bot-tipwatch.service /etc/systemd/system/trading-bot-tipwatch.service',
+              'cp /opt/trading-bot/deploy/trading-bot-tipwatch.timer /etc/systemd/system/trading-bot-tipwatch.timer',
+              'cp /opt/trading-bot/deploy/trading-bot-tipmark.service /etc/systemd/system/trading-bot-tipmark.service',
+              'cp /opt/trading-bot/deploy/trading-bot-tipmark.timer /etc/systemd/system/trading-bot-tipmark.timer',
+              'install -d -o tradingbot -g tradingbot -m 700 /opt/trading-bot/state',
               'if [ -f /opt/trading-bot/deploy/trading-bot-review.service ]; then cp /opt/trading-bot/deploy/trading-bot-review.service /etc/systemd/system/trading-bot-review.service; fi',
               'if [ -f /opt/trading-bot/deploy/trading-bot-review.timer ]; then cp /opt/trading-bot/deploy/trading-bot-review.timer /etc/systemd/system/trading-bot-review.timer; fi',
               'systemctl daemon-reload',
@@ -205,6 +216,7 @@ jobs:
               'systemctl enable --now trading-bot-pgdump.timer',
               'systemctl enable --now trading-bot-engine-review.timer',
               'systemctl enable --now trading-bot-momentum.timer',
+              'if grep -q ^TIP_WATCH_ENABLED=true /opt/trading-bot/deploy/config.env; then systemctl enable trading-bot-tipwatch.timer trading-bot-tipmark.timer && systemctl start trading-bot-tipwatch.timer trading-bot-tipmark.timer; else systemctl disable --now trading-bot-tipwatch.timer trading-bot-tipmark.timer trading-bot-tipwatch.service || true; fi',
               'systemctl enable --now trading-bot-technical.service',
               'if grep -q ^TECH_MCX_ENABLED=true /opt/trading-bot/deploy/mcx.env; then /opt/trading-bot/deploy/ensure_mcx_db.sh && systemctl enable --now trading-bot-mcx.service; else systemctl disable --now trading-bot-mcx.service || true; fi'
             ]" \

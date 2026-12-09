@@ -1,0 +1,27 @@
+[Unit]
+Description=Mark the tip paper book against the journaled chain (PAPER only - writes tip_paper_trades, no orders)
+After=network-online.target trading-bot-bootstrap.service postgresql.service
+Wants=network-online.target postgresql.service
+Requires=trading-bot-bootstrap.service
+
+[Service]
+Type=oneshot
+User=tradingbot
+Group=tradingbot
+WorkingDirectory=/opt/trading-bot
+EnvironmentFile=/opt/trading-bot/.env
+# Every tip under every stop: the channel's own level, one derived from the
+# target (the control), one off the underlying's structure. Idempotent - the
+# insert is ON CONFLICT DO NOTHING on (signal_id, exit_mode, stop_source), so
+# re-running only fills in what the chain has newly made markable.
+ExecStart=/opt/trading-bot/.venv/bin/python -m trading_bot.external_cli papertrade --limit 1000 --stop-source all
+# Needs no Telegram session at all - this reads the database, not the channel.
+Nice=10
+MemoryMax=350M
+TimeoutStartSec=10min
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true

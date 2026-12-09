@@ -1,0 +1,18 @@
+[Unit]
+Description=Re-mark the tip paper book every 15 min during market hours
+
+[Timer]
+# Every 15 min from 03:00 to 10:59 UTC = 08:30 to 16:29 IST, weekdays. That
+# brackets the 09:15-15:30 session with room for a late close.
+#
+# WHY 15 MIN AND NOT 5: papertrade recomputes the WHOLE book each run, so a
+# shorter interval costs a full recompute to gain a few minutes of freshness
+# on the newest row. On a 1 GB box shared with PostgreSQL that trade is not
+# worth it. Ingestion is what is genuinely live (the watcher, every 60s);
+# this is just the marking catching up.
+OnCalendar=Mon..Fri *-*-* 03..10:*/15:00 UTC
+Persistent=false
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

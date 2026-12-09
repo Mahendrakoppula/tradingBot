@@ -207,3 +207,43 @@ class TestSeenAtPlumbing:
         load = src.split("def cmd_load")[1].split("def cmd_backfill")[0]
         assert 'if row.get("seen_at") else None' in load
         assert 'if m["seen_at"]' in load
+
+
+class TestTheWatcherDeadline:
+    """`watch --until` is what lets the box run the watcher under a timer.
+
+    The unit sets Restart=on-failure, so the difference between "exited
+    cleanly at 15:40" and "died" decides whether systemd restarts it all
+    night. These pin that boundary.
+    """
+
+    def test_no_until_means_run_until_stopped(self):
+        assert external_cli.watch_deadline(None) is None
+        assert external_cli.watch_deadline("") is None
+
+    def test_it_resolves_to_that_time_today_in_ist(self):
+        now = dt.datetime(2026, 12, 10, 9, 10, tzinfo=IST)
+        got = external_cli.watch_deadline("15:40", now=now)
+        assert got == dt.datetime(2026, 12, 10, 15, 40, tzinfo=IST)
+
+    def test_a_bare_hour_is_accepted(self):
+        now = dt.datetime(2026, 12, 10, 9, 10, tzinfo=IST)
+        assert external_cli.watch_deadline("15", now=now).hour == 15
+
+    def test_a_time_already_past_does_not_roll_to_tomorrow(self):
+        """A unit that starts late must stop, not run an extra 24 hours.
+
+        Rolling forward would silently turn a 10-second-late start into a
+        watcher polling Telegram through the night, which is exactly the
+        surprise the timer is supposed to prevent.
+        """
+        now = dt.datetime(2026, 12, 10, 16, 0, tzinfo=IST)
+        got = external_cli.watch_deadline("15:40", now=now)
+        assert got < now
+        assert got.day == 10
+
+    def test_the_deadline_is_timezone_aware_so_host_clock_cannot_shift_it(self):
+        """The box runs UTC; the deadline is an IST instant regardless."""
+        got = external_cli.watch_deadline("15:40", now=dt.datetime(2026, 12, 10, 9, 0, tzinfo=IST))
+        assert got.utcoffset() == dt.timedelta(hours=5, minutes=30)
+        assert got.astimezone(dt.timezone.utc).hour == 10  # 15:40 IST = 10:10 UTC

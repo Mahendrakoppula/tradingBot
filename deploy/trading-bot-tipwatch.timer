@@ -1,0 +1,14 @@
+[Unit]
+Description=Start the tip channel watcher at 09:10 IST each weekday (5 min before the open)
+
+[Timer]
+# 03:40 UTC = 09:10 IST. The watcher exits itself at 15:40 IST (--until).
+OnCalendar=Mon..Fri *-*-* 03:40:00 UTC
+# Persistent=false on purpose: if the box was down at 09:10 there is no value
+# in starting a market-hours watcher at 14:00 and pretending the morning was
+# covered. A missed morning should look missed.
+Persistent=false
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

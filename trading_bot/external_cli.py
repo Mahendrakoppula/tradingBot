@@ -205,20 +205,48 @@ def cmd_backfill(args) -> int:
     return 0
 
 
+def watch_deadline(until: str | None, now: dt.datetime | None = None) -> dt.datetime | None:
+    """Parse `--until HH:MM` into an IST instant today, or None for forever.
+
+    Returns None when `until` is empty so the watcher runs until killed. A
+    time already past today yields a deadline in the past, which the caller
+    treats as "stop immediately" rather than rolling to tomorrow: the timer
+    owns when a run starts, and silently running an extra 24h because the
+    unit started a minute late is exactly the surprise worth avoiding.
+    """
+    if not until:
+        return None
+    hh, _, mm = until.partition(":")
+    now = now or dt.datetime.now(IST)
+    return now.replace(hour=int(hh), minute=int(mm or 0), second=0, microsecond=0)
+
+
 def cmd_watch(args) -> int:
     cfg = EngineConfig.from_env()
     db = _open(cfg)
     store.ensure_schema(db)
     sources = _sources(args)
-    print(f"watching {sources} every {args.interval}s; Ctrl-C to stop")
+    deadline = watch_deadline(getattr(args, "until", None))
+    # A clean exit (0) at the deadline is what lets systemd run this under
+    # Restart=on-failure: the end of the session is not a failure, so the
+    # unit stays stopped until its timer starts it again tomorrow, while a
+    # genuine crash still restarts. Killing it on RuntimeMaxSec instead
+    # would look like a failure and restart-loop all night.
+    horizon = f"until {deadline:%H:%M} IST" if deadline else "until stopped"
+    print(f"watching {sources} every {args.interval}s, {horizon}")
     while True:
+        if deadline and dt.datetime.now(IST) >= deadline:
+            print(f"{dt.datetime.now(IST):%H:%M:%S} reached {deadline:%H:%M} IST - stopping")
+            return 0
         for src in sources:
             try:
                 msgs = reader.fetch(src, limit=args.limit, min_id=store.last_msg_id(db, src))
                 if msgs:
-                    print(f"{dt.datetime.now(IST):%H:%M:%S} {src}: {reader.ingest_messages(db, src, msgs)}")
+                    print(f"{dt.datetime.now(IST):%H:%M:%S} {src}: {reader.ingest_messages(db, src, msgs)}",
+                          flush=True)
             except Exception as exc:  # noqa: BLE001 - a poll failure must not end the watch
-                print(f"{dt.datetime.now(IST):%H:%M:%S} {src}: poll failed: {exc!r}", file=sys.stderr)
+                print(f"{dt.datetime.now(IST):%H:%M:%S} {src}: poll failed: {exc!r}",
+                      file=sys.stderr, flush=True)
         time.sleep(args.interval)
 
 
@@ -543,6 +571,8 @@ def main(argv=None) -> int:
             p.add_argument("--all", action="store_true", help="re-read the whole channel, not just new messages")
         if name == "watch":
             p.add_argument("--interval", type=int, default=60)
+            p.add_argument("--until", default=None, metavar="HH:MM",
+                           help="exit cleanly at this IST time (default: run until stopped)")
     args = ap.parse_args(argv)
     fn = {"login": cmd_login, "channels": cmd_channels,
           "pull": cmd_pull, "load": cmd_load,
